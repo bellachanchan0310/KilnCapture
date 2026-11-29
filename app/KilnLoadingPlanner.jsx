@@ -1,0 +1,1430 @@
+"use client";
+import React, { useState, useRef, useMemo, useEffect } from "react";
+
+/* ============================================================
+   KILN LOADING PLANNER v2
+   - Pots as arbitrary extruded footprints: circle / rectangle / traced shape
+   - Two capture modes: live camera auto-detect, or trace on a top-down photo
+   - Raster (pixel) nesting engine with rotation, posts, gap dilation
+   - Per-pot info panel: dimensions, photos, owner details, firing history
+   ============================================================ */
+
+const IN = 2.54; // 1 inch in cm
+const POST_SIDE = IN; // 1" x 1" post footprint
+const POST_R = (POST_SIDE * Math.SQRT2) / 2; // bounding circle of square post
+const SHELF_T = IN; // 1" shelf
+const RES = 0.5; // raster nesting resolution, cm per grid cell
+const WALL_CLEAR = IN; // pots must stay 1" from the kiln wall (element damage)
+const BOTTOM_MIN = 4 * IN; // bottom layer reserves at least 4" of vertical space for tall pots
+
+/* ---------------- Footprint geometry ---------------- */
+// footprint: {type:'circle', dia} | {type:'rect', w, d} | {type:'poly', pts:[{x,y}]} (pts centred on centroid, cm)
+
+function fpArea(fp) {
+  if (fp.type === "circle") return Math.PI * (fp.dia / 2) ** 2;
+  if (fp.type === "rect") return fp.w * fp.d;
+  let a = 0;
+  const p = fp.pts;
+  for (let i = 0; i < p.length; i++) {
+    const q = p[(i + 1) % p.length];
+    a += p[i].x * q.y - q.x * p[i].y;
+  }
+  return Math.abs(a) / 2;
+}
+
+function fpMaxDim(fp) {
+  if (fp.type === "circle") return fp.dia;
+  if (fp.type === "rect") return Math.hypot(fp.w, fp.d);
+  let m = 0;
+  const p = fp.pts;
+  for (let i = 0; i < p.length; i++)
+    for (let j = i + 1; j < p.length; j++) m = Math.max(m, Math.hypot(p[i].x - p[j].x, p[i].y - p[j].y));
+  return m;
+}
+
+function describeFp(fp) {
+  if (fp.type === "circle") return `⌀ ${fp.dia.toFixed(1)} cm`;
+  if (fp.type === "rect") return `${fp.w.toFixed(1)} × ${fp.d.toFixed(1)} cm`;
+  return `free-form · ${fpArea(fp).toFixed(0)} cm² · max ${fpMaxDim(fp).toFixed(1)} cm`;
+}
+
+function pointInFp(fp, x, y) {
+  if (fp.type === "circle") return x * x + y * y <= (fp.dia / 2) ** 2;
+  if (fp.type === "rect") return Math.abs(x) <= fp.w / 2 && Math.abs(y) <= fp.d / 2;
+  const p = fp.pts;
+  let inside = false;
+  for (let i = 0, j = p.length - 1; i < p.length; j = i++) {
+    if (p[i].y > y !== p[j].y > y && x < ((p[j].x - p[i].x) * (y - p[i].y)) / (p[j].y - p[i].y) + p[i].x)
+      inside = !inside;
+  }
+  return inside;
+}
+
+function polyCentroid(pts) {
+  let a = 0, cx = 0, cy = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i], q = pts[(i + 1) % pts.length];
+    const cr = p.x * q.y - q.x * p.y;
+    a += cr; cx += (p.x + q.x) * cr; cy += (p.y + q.y) * cr;
+  }
+  a /= 2;
+  if (Math.abs(a) < 1e-6) {
+    // degenerate: average
+    return { x: pts.reduce((s, p) => s + p.x, 0) / pts.length, y: pts.reduce((s, p) => s + p.y, 0) / pts.length };
+  }
+  return { x: cx / (6 * a), y: cy / (6 * a) };
+}
+
+function centerPoly(pts) {
+  const c = polyCentroid(pts);
+  return pts.map((p) => ({ x: p.x - c.x, y: p.y - c.y }));
+}
+
+function scalePoly(pts, f) {
+  return pts.map((p) => ({ x: p.x * f, y: p.y * f }));
+}
+
+// Ramer-Douglas-Peucker simplification
+function rdp(pts, eps) {
+  if (pts.length < 3) return pts;
+  const d2line = (p, a, b) => {
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const L2 = dx * dx + dy * dy;
+    if (L2 === 0) return Math.hypot(p.x - a.x, p.y - a.y);
+    let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / L2;
+    t = Math.max(0, Math.min(1, t));
+    return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+  };
+  const keep = new Array(pts.length).fill(false);
+  keep[0] = keep[pts.length - 1] = true;
+  const stack = [[0, pts.length - 1]];
+  while (stack.length) {
+    const [s, e] = stack.pop();
+    let dmax = 0, idx = -1;
+    for (let i = s + 1; i < e; i++) {
+      const d = d2line(pts[i], pts[s], pts[e]);
+      if (d > dmax) { dmax = d; idx = i; }
+    }
+    if (dmax > eps) { keep[idx] = true; stack.push([s, idx], [idx, e]); }
+  }
+  return pts.filter((_, i) => keep[i]);
+}
+
+/* ---------------- Raster nesting engine ----------------
+   Every footprint is rasterised at RES cm/cell, dilated by gap/2
+   (a disk kernel), and placed greedily onto an occupancy grid.
+   Two dilated shapes that don't overlap are >= gap apart. */
+
+const cellCache = new Map();
+
+function shapeCellOffsets(fp, rotDeg, inflate, cacheKey) {
+  const key = cacheKey ? `${cacheKey}|${rotDeg}|${inflate}` : null;
+  if (key && cellCache.has(key)) return cellCache.get(key);
+  const R = fpMaxDim(fp) / 2 + inflate + RES;
+  const n = Math.ceil(R / RES);
+  const size = 2 * n + 1;
+  const base = new Uint8Array(size * size);
+  const rad = -rotDeg * (Math.PI / 180); // inverse-rotate sample into shape frame
+  const c = Math.cos(rad), s = Math.sin(rad);
+  for (let gy = -n; gy <= n; gy++) {
+    for (let gx = -n; gx <= n; gx++) {
+      const wx = gx * RES, wy = gy * RES;
+      if (pointInFp(fp, wx * c - wy * s, wx * s + wy * c)) base[(gy + n) * size + (gx + n)] = 1;
+    }
+  }
+  const dr = Math.max(0, Math.round(inflate / RES));
+  const disk = [];
+  for (let dy = -dr; dy <= dr; dy++)
+    for (let dx = -dr; dx <= dr; dx++) if (dx * dx + dy * dy <= dr * dr + 0.01) disk.push([dx, dy]);
+  const seen = new Uint8Array(size * size);
+  const offs = [];
+  for (let gy = 0; gy < size; gy++) {
+    for (let gx = 0; gx < size; gx++) {
+      if (!base[gy * size + gx]) continue;
+      for (const [dx, dy] of disk) {
+        const x = gx + dx, y = gy + dy;
+        if (x < 0 || y < 0 || x >= size || y >= size) continue;
+        const i = y * size + x;
+        if (!seen[i]) { seen[i] = 1; offs.push({ dx: x - n, dy: y - n }); }
+      }
+    }
+  }
+  if (key) cellCache.set(key, offs);
+  return offs;
+}
+
+function makeGrid(kiln, gap) {
+  const W = kiln.shape === "round" ? kiln.dia : kiln.w;
+  const D = kiln.shape === "round" ? kiln.dia : kiln.d;
+  const gw = Math.round(W / RES), gd = Math.round(D / RES);
+  // shapes are dilated by gap/2, so eroding the mask by (WALL_CLEAR - gap/2)
+  // keeps the actual pot surface >= WALL_CLEAR from the wall
+  const e = Math.max(0, WALL_CLEAR - gap / 2);
+  const inside = new Uint8Array(gw * gd);
+  for (let gy = 0; gy < gd; gy++) {
+    for (let gx = 0; gx < gw; gx++) {
+      const x = (gx + 0.5) * RES, y = (gy + 0.5) * RES;
+      inside[gy * gw + gx] = kiln.shape === "round"
+        ? (Math.hypot(x - W / 2, y - W / 2) <= W / 2 - e ? 1 : 0)
+        : (x >= e && x <= W - e && y >= e && y <= D - e ? 1 : 0);
+    }
+  }
+  return { gw, gd, inside, occ: new Uint8Array(gw * gd), W, D };
+}
+
+function stampDisk(grid, cx, cy, r) {
+  const x0 = Math.max(0, Math.floor((cx - r) / RES)), x1 = Math.min(grid.gw - 1, Math.ceil((cx + r) / RES));
+  const y0 = Math.max(0, Math.floor((cy - r) / RES)), y1 = Math.min(grid.gd - 1, Math.ceil((cy + r) / RES));
+  for (let gy = y0; gy <= y1; gy++)
+    for (let gx = x0; gx <= x1; gx++) {
+      if (Math.hypot((gx + 0.5) * RES - cx, (gy + 0.5) * RES - cy) <= r) grid.occ[gy * grid.gw + gx] = 1;
+    }
+}
+
+function canPlaceAt(grid, offs, gx, gy, region) {
+  for (let i = 0; i < offs.length; i++) {
+    const x = gx + offs[i].dx, y = gy + offs[i].dy;
+    if (x < 0 || y < 0 || x >= grid.gw || y >= grid.gd) return false;
+    if (region && (y < region.min || y > region.max)) return false;
+    const idx = y * grid.gw + x;
+    if (!grid.inside[idx] || grid.occ[idx]) return false;
+  }
+  return true;
+}
+
+function stampShape(grid, offs, gx, gy) {
+  for (const o of offs) grid.occ[(gy + o.dy) * grid.gw + (gx + o.dx)] = 1;
+}
+
+function rotationsFor(fp) {
+  if (fp.type === "circle") return [0];
+  if (fp.type === "rect") return [0, 90, 45, 135];
+  return [0, 45, 90, 135, 180, 225, 270, 315];
+}
+
+// Place one pot; returns {x, y, rot} in cm (centroid) or null. Mutates grid on success.
+// Scoring anchors placement to a wall edge (onion-ring growth) rather than the
+// kiln centre: a first pot at dead centre would block any other large piece.
+function placeOne(grid, pot, gap, anchor, region) {
+  let best = null, bestScore = Infinity;
+  const tgx = anchor.x / RES, tgy = anchor.y / RES;
+  for (const rot of rotationsFor(pot.footprint)) {
+    const offs = shapeCellOffsets(pot.footprint, rot, gap / 2, pot.id);
+    for (let gy = 0; gy < grid.gd; gy += 2) {
+      for (let gx = 0; gx < grid.gw; gx += 2) {
+        if (!canPlaceAt(grid, offs, gx, gy, region)) continue;
+        const sc = (gx - tgx) ** 2 + (gy - tgy) ** 2;
+        if (sc < bestScore) { bestScore = sc; best = { gx, gy, rot, offs }; }
+      }
+    }
+  }
+  if (!best) return null;
+  // refine around coarse best
+  for (let dy = -2; dy <= 2; dy++) {
+    for (let dx = -2; dx <= 2; dx++) {
+      const gx = best.gx + dx, gy = best.gy + dy;
+      if (canPlaceAt(grid, best.offs, gx, gy, region)) {
+        const sc = (gx - tgx) ** 2 + (gy - tgy) ** 2;
+        if (sc < bestScore) { bestScore = sc; best = { ...best, gx, gy }; }
+      }
+    }
+  }
+  stampShape(grid, best.offs, best.gx, best.gy);
+  return { x: best.gx * RES, y: best.gy * RES, rot: best.rot };
+}
+
+// Pack a whole set (largest area first); null if any pot fails.
+function packSequence(pots, kiln, gap, postCircles, region) {
+  const grid = makeGrid(kiln, gap);
+  for (const p of postCircles) stampDisk(grid, p.x, p.y, p.r);
+  const order = pots.map((_, i) => i).sort((a, b) => fpArea(pots[b].footprint) - fpArea(pots[a].footprint));
+  const placements = new Array(pots.length).fill(null);
+  const anchor = { x: grid.W / 2, y: region && region.min > 0 ? grid.D : 0 };
+  for (const idx of order) {
+    const plc = placeOne(grid, pots[idx], gap, anchor, region);
+    if (!plc) return null;
+    placements[idx] = plc;
+  }
+  return placements;
+}
+
+// Incrementally fill a shelf in the given (height-sorted) order.
+function greedyFill(remaining, kiln, gap, postCircles, region) {
+  const grid = makeGrid(kiln, gap);
+  for (const p of postCircles) stampDisk(grid, p.x, p.y, p.r);
+  const anchor = { x: grid.W / 2, y: region && region.min > 0 ? grid.D : 0 };
+  const pots = [], placements = [], rest = [];
+  for (const p of remaining) {
+    const plc = placeOne(grid, p, gap, anchor, region);
+    if (plc) { pots.push(p); placements.push(plc); }
+    else rest.push(p);
+  }
+  return { pots, placements, rest };
+}
+
+/* ---------------- Shelf furniture ---------------- */
+
+function postObstacles(kiln, gap) {
+  const r = POST_R + gap / 2;
+  const margin = 0.4;
+  if (kiln.shape === "round") {
+    const R = kiln.dia / 2;
+    const rad = R - POST_R - margin;
+    return [45, 135, 225, 315].map((deg) => ({
+      x: R + rad * Math.cos((deg * Math.PI) / 180),
+      y: R + rad * Math.sin((deg * Math.PI) / 180),
+      r, post: true,
+    }));
+  }
+  const inset = POST_R + margin;
+  return [
+    { x: inset, y: inset, r, post: true },
+    { x: kiln.w - inset, y: inset, r, post: true },
+    { x: inset, y: kiln.d - inset, r, post: true },
+    { x: kiln.w - inset, y: kiln.d - inset, r, post: true },
+  ];
+}
+
+function halfPostObstacles(kiln, gap) {
+  const r = POST_R + gap / 2;
+  const m = 0.4;
+  if (kiln.shape === "round") {
+    const R = kiln.dia / 2;
+    const rad = R - POST_R - m;
+    const edgeY = R + POST_R + m + 0.3;
+    return [
+      { x: R - R * 0.5, y: edgeY, r, post: true },
+      { x: R + R * 0.5, y: edgeY, r, post: true },
+      { x: R + rad * Math.cos(Math.PI / 3), y: R + rad * Math.sin(Math.PI / 3), r, post: true },
+      { x: R + rad * Math.cos((2 * Math.PI) / 3), y: R + rad * Math.sin((2 * Math.PI) / 3), r, post: true },
+    ];
+  }
+  const inset = POST_R + m;
+  return [
+    { x: inset, y: kiln.d / 2 + inset, r, post: true },
+    { x: kiln.w - inset, y: kiln.d / 2 + inset, r, post: true },
+    { x: inset, y: kiln.d - inset, r, post: true },
+    { x: kiln.w - inset, y: kiln.d - inset, r, post: true },
+  ];
+}
+
+/* ---------------- Layer planner ---------------- */
+
+const layerAllPots = (l) =>
+  l.kind === "split" ? [...l.tall.pots, ...l.tier1.pots, ...l.tier2.pots] : l.pots;
+
+function buildNormalLayer(remaining, kiln, gap) {
+  const fill = greedyFill(remaining, kiln, gap, postObstacles(kiln, gap), null);
+  if (!fill.pots.length) return null;
+  return {
+    kind: "normal", pots: fill.pots, placements: fill.placements, rest: fill.rest,
+    posts: postObstacles(kiln, 0), halfPosts: [],
+    tallest: fill.pots[0].h, count: fill.pots.length, hasPostsAbove: true,
+  };
+}
+
+function buildSplitLayer(remaining, kiln, gap, headroom) {
+  const D = kiln.shape === "round" ? kiln.dia : kiln.d;
+  const gd = Math.round(D / RES);
+  const midCell = Math.floor(gd / 2);
+  const regionA = { min: 0, max: midCell - 1 };
+  const regionB = { min: midCell, max: gd - 1 };
+  const mid = D / 2;
+  const mainInf = postObstacles(kiln, gap);
+  const postsA = mainInf.filter((p) => p.y <= mid);
+  const postsB = mainInf.filter((p) => p.y > mid);
+  const halfInf = halfPostObstacles(kiln, gap);
+
+  const tall = greedyFill(remaining, kiln, gap, postsA, regionA);
+  if (!tall.pots.length) return null;
+  const T = tall.pots[0].h;
+  // tier1 + headroom + half shelf + tier2 + headroom <= T + headroom
+  const budget = T - SHELF_T - headroom;
+  if (budget < 2) return null;
+
+  const cap1 = budget / 2;
+  const t1 = greedyFill(tall.rest.filter((p) => p.h <= cap1), kiln, gap, [...postsB, ...halfInf], regionB);
+  if (!t1.pots.length) return null;
+  const cap2 = budget - t1.pots[0].h;
+  const t2 = greedyFill(t1.rest.filter((p) => p.h <= cap2), kiln, gap, postsB, regionB);
+  if (!t2.pots.length) return null;
+
+  const placedIds = new Set([...tall.pots, ...t1.pots, ...t2.pots].map((p) => p.id));
+  return {
+    kind: "split", tallest: T, hasPostsAbove: true,
+    count: tall.pots.length + t1.pots.length + t2.pots.length,
+    rest: remaining.filter((p) => !placedIds.has(p.id)),
+    posts: postObstacles(kiln, 0), halfPosts: halfPostObstacles(kiln, 0),
+    tall: { pots: tall.pots, placements: tall.placements },
+    tier1: { pots: t1.pots, placements: t1.placements },
+    tier2: { pots: t2.pots, placements: t2.placements },
+    mid,
+  };
+}
+
+function planLoad(pots, kiln, settings) {
+  const { gap, headroom, halfShelves } = settings;
+  const unplaceable = [];
+  const candidates = [];
+  for (const p of pots) {
+    if (!packSequence([p], kiln, gap, [], null)) unplaceable.push(p);
+    else candidates.push(p);
+  }
+
+  let remaining = [...candidates].sort((a, b) => b.h - a.h);
+  const layers = [];
+  let isBottom = true;
+
+  while (remaining.length) {
+    // Would ALL remaining pots fit on one shelf (this also covers a single-layer load)?
+    const finalPlc = packSequence(remaining, kiln, gap, [], null);
+    if (finalPlc) {
+      layers.push({
+        kind: "normal", pots: remaining, placements: finalPlc, posts: [], halfPosts: [],
+        tallest: remaining[0].h, count: remaining.length, hasPostsAbove: false, isBottom,
+      });
+      remaining = [];
+      break;
+    }
+    // Bottom layer: prefer pots tall enough to justify its reserved 4-5" band.
+    // Shorter pots only end up here if no tall pots exist ("no other options").
+    let pool = remaining;
+    if (isBottom) {
+      const tallEnough = remaining.filter((p) => p.h >= BOTTOM_MIN - headroom);
+      if (tallEnough.length) pool = tallEnough;
+    }
+    const normal = buildNormalLayer(pool, kiln, gap);
+    let chosen = normal;
+    if (halfShelves) {
+      const split = buildSplitLayer(pool, kiln, gap, headroom);
+      if (split && (!normal || split.count > normal.count)) chosen = split;
+    }
+    if (!chosen) {
+      unplaceable.push(remaining.shift());
+      continue;
+    }
+    // rest must be computed against the FULL remaining list (pool may be a subset)
+    const placedIds = new Set(layerAllPots(chosen).map((p) => p.id));
+    chosen.rest = remaining.filter((p) => !placedIds.has(p.id));
+    chosen.isBottom = isBottom;
+    layers.push(chosen);
+    remaining = chosen.rest;
+    isBottom = false;
+  }
+
+  const placedLayers = [], overflowLayers = [];
+  let usedH = IN; // bottom riser posts
+  for (const layer of layers) {
+    // bottom layer keeps at least a 4" band even if its pots are shorter
+    const band = Math.max(layer.tallest + headroom, layer.isBottom ? BOTTOM_MIN : 0);
+    const cost = SHELF_T + band;
+    layer.band = band;
+    if (usedH + cost <= kiln.height + 0.01) { usedH += cost; placedLayers.push(layer); }
+    else overflowLayers.push(layer);
+  }
+  return { layers: placedLayers, overflow: overflowLayers, unplaceable, usedHeight: usedH };
+}
+
+/* ---------------- Presets ---------------- */
+
+const PRESET_KILNS = [
+  { id: "km818", name: "Skutt KM-818", shape: "round", dia: 44.5, height: 45.7 },
+  { id: "km1027", name: "Skutt KM-1027", shape: "round", dia: 59.7, height: 68.6 },
+  { id: "e23s", name: "L&L e23S", shape: "round", dia: 59.0, height: 45.7 },
+  { id: "top60", name: "Nabertherm Top 60", shape: "round", dia: 41.0, height: 46.0 },
+  { id: "te75", name: "Rohde TE 75 MCC", shape: "round", dia: 45.0, height: 46.0 },
+  { id: "n100", name: "Nabertherm N 100 (front loader)", shape: "rect", w: 40, d: 53, height: 46 },
+];
+
+const POT_COLORS = ["#C4552D", "#3E6B62", "#8A5A83", "#B8860B", "#5B7A9D", "#A0522D", "#6B8E23", "#996663"];
+
+/* ---------------- UI helpers ---------------- */
+
+const cmIn = (cm) => `${cm.toFixed(1)} cm · ${(cm / IN).toFixed(1)}″`;
+const today = () => new Date().toISOString().slice(0, 10);
+
+const btnPrimary = {
+  background: "var(--clay)", color: "#fff", border: "none", padding: "11px 20px",
+  borderRadius: 12, fontSize: 15, fontWeight: 700, cursor: "pointer", fontFamily: "inherit",
+  boxShadow: "0 4px 0 #8f3a1c",
+};
+const btnGlaze = { ...btnPrimary, background: "var(--glaze)", boxShadow: "0 4px 0 #2c4d46" };
+const btnGhost = {
+  background: "transparent", color: "var(--ink)", border: "1.5px solid var(--line)",
+  padding: "8px 14px", borderRadius: 10, fontSize: 13.5, cursor: "pointer", fontFamily: "inherit",
+};
+const card = { background: "#fff", border: "1.5px solid var(--line)", borderRadius: 16, padding: 16 };
+const labelStyle = { display: "flex", flexDirection: "column", gap: 4, fontSize: 11, letterSpacing: "0.06em", textTransform: "uppercase", color: "var(--muted)" };
+const inputStyle = { padding: "8px 10px", border: "1.5px solid var(--line)", borderRadius: 10, background: "#fff", fontFamily: "inherit", fontSize: 15, color: "var(--ink)" };
+
+function Num({ label, value, onChange, step = 0.5, min = 0, suffix = "cm", width = 88 }) {
+  return (
+    <label style={labelStyle}>
+      {label}
+      <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+        <input type="number" step={step} min={min} value={value}
+          onChange={(e) => onChange(parseFloat(e.target.value) || 0)}
+          style={{ ...inputStyle, width }} />
+        <span style={{ fontSize: 12, textTransform: "none", letterSpacing: 0 }}>{suffix}</span>
+      </span>
+    </label>
+  );
+}
+
+function Txt({ label, value, onChange, placeholder = "", width = 150, type = "text" }) {
+  return (
+    <label style={labelStyle}>
+      {label}
+      <input type={type} value={value} placeholder={placeholder}
+        onChange={(e) => onChange(e.target.value)} style={{ ...inputStyle, width }} />
+    </label>
+  );
+}
+
+/* ---------------- Footprint rendering ---------------- */
+
+function fpPath(fp, s) {
+  if (fp.type === "poly") return fp.pts.map((p, i) => `${i ? "L" : "M"}${(p.x * s).toFixed(1)},${(p.y * s).toFixed(1)}`).join(" ") + " Z";
+  return null;
+}
+
+function FootprintShape({ fp, plc, s, color, faded, label }) {
+  const common = { fill: color, opacity: faded ? 0.42 : 0.88, stroke: "#fff", strokeWidth: 1.5, strokeDasharray: faded ? "5 4" : "0" };
+  let shape;
+  if (fp.type === "circle") shape = <circle r={(fp.dia / 2) * s} {...common} />;
+  else if (fp.type === "rect") shape = <rect x={(-fp.w / 2) * s} y={(-fp.d / 2) * s} width={fp.w * s} height={fp.d * s} rx={2} {...common} />;
+  else shape = <path d={fpPath(fp, s)} {...common} />;
+  const fs = Math.max(8, Math.min(14, Math.sqrt(fpArea(fp)) * s * 0.4));
+  return (
+    <g transform={`translate(${plc.x * s} ${plc.y * s})`}>
+      <g transform={`rotate(${plc.rot})`}>{shape}</g>
+      <text textAnchor="middle" dominantBaseline="central" fill={faded ? "var(--ink)" : "#fff"}
+        fontSize={fs} fontWeight={700} style={{ fontFamily: "var(--body)" }}>{label}</text>
+    </g>
+  );
+}
+
+function FootprintThumb({ fp, color, size = 46 }) {
+  const m = fpMaxDim(fp) || 1;
+  const s = (size - 8) / m;
+  return (
+    <svg width={size} height={size} viewBox={`${-size / 2} ${-size / 2} ${size} ${size}`}
+      style={{ background: "#EFE4D3", borderRadius: 10, border: "1.5px solid var(--line)", flexShrink: 0 }}>
+      {fp.type === "circle" && <circle r={(fp.dia / 2) * s} fill={color} opacity={0.85} />}
+      {fp.type === "rect" && <rect x={(-fp.w / 2) * s} y={(-fp.d / 2) * s} width={fp.w * s} height={fp.d * s} rx={2} fill={color} opacity={0.85} />}
+      {fp.type === "poly" && <path d={fpPath(fp, s)} fill={color} opacity={0.85} />}
+    </svg>
+  );
+}
+
+/* ---------------- Contour detection (live scan) ---------------- */
+
+function detectContour(data, w, h, tol) {
+  let r = 0, g = 0, b = 0, c = 0;
+  const addPx = (x, y) => { const i = 4 * (y * w + x); r += data[i]; g += data[i + 1]; b += data[i + 2]; c++; };
+  for (let x = 0; x < w; x++) { addPx(x, 0); addPx(x, h - 1); }
+  for (let y = 0; y < h; y++) { addPx(0, y); addPx(w - 1, y); }
+  r /= c; g /= c; b /= c;
+  const mask = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    const j = 4 * i;
+    if (Math.hypot(data[j] - r, data[j + 1] - g, data[j + 2] - b) > tol) mask[i] = 1;
+  }
+  const lab = new Int32Array(w * h);
+  const stack = new Int32Array(w * h);
+  let bestId = 0, bestSize = 0, id = 0;
+  for (let i = 0; i < w * h; i++) {
+    if (!mask[i] || lab[i]) continue;
+    id++; let sp = 0; stack[sp++] = i; lab[i] = id; let size = 0;
+    while (sp) {
+      const cur = stack[--sp]; size++;
+      const x = cur % w;
+      if (x > 0 && mask[cur - 1] && !lab[cur - 1]) { lab[cur - 1] = id; stack[sp++] = cur - 1; }
+      if (x < w - 1 && mask[cur + 1] && !lab[cur + 1]) { lab[cur + 1] = id; stack[sp++] = cur + 1; }
+      if (cur >= w && mask[cur - w] && !lab[cur - w]) { lab[cur - w] = id; stack[sp++] = cur - w; }
+      if (cur < w * (h - 1) && mask[cur + w] && !lab[cur + w]) { lab[cur + w] = id; stack[sp++] = cur + w; }
+    }
+    if (size > bestSize) { bestSize = size; bestId = id; }
+  }
+  if (bestSize < w * h * 0.02) return null;
+  const comp = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) comp[i] = lab[i] === bestId ? 1 : 0;
+  let sx = -1, sy = -1;
+  outer: for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (comp[y * w + x]) { sx = x; sy = y; break outer; }
+  const dirs = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]];
+  const pts = [];
+  let cx = sx, cy = sy, dir = 6;
+  for (let step = 0; step < w * h; step++) {
+    pts.push({ x: cx, y: cy });
+    let found = false;
+    for (let i = 0; i < 8; i++) {
+      const d = (dir + 5 + i) % 8;
+      const nx = cx + dirs[d][0], ny = cy + dirs[d][1];
+      if (nx >= 0 && ny >= 0 && nx < w && ny < h && comp[ny * w + nx]) { cx = nx; cy = ny; dir = d; found = true; break; }
+    }
+    if (!found) break;
+    if (cx === sx && cy === sy && pts.length > 3) break;
+  }
+  if (pts.length < 8) return null;
+  return rdp(pts, 1.2).map((p) => ({ x: p.x / w, y: p.y / h }));
+}
+
+/* ---------------- Measure surface (image + line drag / freehand trace) ---------------- */
+
+function MeasureSurface({ img, mode, lines = [], onLine, onTrace, contourNorm, lineColors = ["#3E6B62", "#C4552D", "#8A5A83"] }) {
+  const boxRef = useRef(null);
+  const [drag, setDrag] = useState(null);
+  const [trace, setTrace] = useState([]);
+  const rel = (e) => {
+    const r = boxRef.current.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top, bw: r.width, bh: r.height };
+  };
+  const down = (e) => {
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    const p = rel(e);
+    if (mode === "line") setDrag({ x1: p.x, y1: p.y, x2: p.x, y2: p.y });
+    else setTrace([{ x: p.x, y: p.y }]);
+  };
+  const move = (e) => {
+    if (mode === "line" && drag) { const p = rel(e); setDrag((d) => ({ ...d, x2: p.x, y2: p.y })); }
+    else if (mode === "trace" && trace.length) {
+      const p = rel(e);
+      const last = trace[trace.length - 1];
+      if (Math.hypot(p.x - last.x, p.y - last.y) > 4) setTrace((t) => [...t, { x: p.x, y: p.y }]);
+    }
+  };
+  const up = (e) => {
+    const p = rel(e);
+    if (mode === "line" && drag) {
+      if (Math.hypot(drag.x2 - drag.x1, drag.y2 - drag.y1) > 8) onLine(drag, { w: p.bw, h: p.bh });
+      setDrag(null);
+    } else if (mode === "trace" && trace.length > 8) {
+      onTrace(trace, { w: p.bw, h: p.bh });
+      setTrace([]);
+    } else setTrace([]);
+  };
+  const box = boxRef.current?.getBoundingClientRect();
+  return (
+    <div ref={boxRef} onPointerDown={down} onPointerMove={move} onPointerUp={up}
+      style={{ position: "relative", touchAction: "none", cursor: "crosshair", borderRadius: 14, overflow: "hidden", border: "1.5px solid var(--line)" }}>
+      <img src={img} alt="" style={{ width: "100%", display: "block", userSelect: "none", pointerEvents: "none" }} />
+      <svg style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}>
+        {contourNorm && box && (
+          <polygon points={contourNorm.map((p) => `${p.x * box.width},${p.y * box.height}`).join(" ")}
+            fill="rgba(62,107,98,0.25)" stroke="#3E6B62" strokeWidth={2.5} />
+        )}
+        {[...lines, ...(drag ? [drag] : [])].map((l, i) => (
+          <g key={i}>
+            <line x1={l.x1} y1={l.y1} x2={l.x2} y2={l.y2} stroke={lineColors[i % lineColors.length]} strokeWidth={4} strokeLinecap="round" />
+            <circle cx={l.x1} cy={l.y1} r={5} fill={lineColors[i % lineColors.length]} />
+            <circle cx={l.x2} cy={l.y2} r={5} fill={lineColors[i % lineColors.length]} />
+          </g>
+        ))}
+        {trace.length > 1 && <polyline points={trace.map((p) => `${p.x},${p.y}`).join(" ")} fill="none" stroke="#C4552D" strokeWidth={3} />}
+      </svg>
+    </div>
+  );
+}
+
+/* ---------------- Scan modal ---------------- */
+
+function ScanModal({ onClose, onSave }) {
+  const [stage, setStage] = useState("mode"); // mode | live | ref | trace | height | heightPhoto | done-flash
+  const [photo, setPhoto] = useState(null);
+  const [contourNorm, setContourNorm] = useState(null); // normalized detected contour (live mode)
+  const [refLen, setRefLen] = useState(8.56);
+  const [scale, setScale] = useState(null); // cm per displayed px
+  const [shapeCm, setShapeCm] = useState(null); // centred poly pts in cm
+  const [hVal, setHVal] = useState(15);
+  const [hLines, setHLines] = useState([]);
+  const [hPhoto, setHPhoto] = useState(null);
+  const [tol, setTol] = useState(45);
+  const [camError, setCamError] = useState(null);
+  const [savedFlash, setSavedFlash] = useState(false);
+  const fileRef = useRef(null);
+  const hFileRef = useRef(null);
+  const videoRef = useRef(null);
+  const workRef = useRef(null);
+  const streamRef = useRef(null);
+  const liveContour = useRef(null);
+
+  // live camera lifecycle
+  useEffect(() => {
+    if (stage !== "live") return;
+    let interval;
+    (async () => {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+        streamRef.current = stream;
+        if (videoRef.current) { videoRef.current.srcObject = stream; await videoRef.current.play(); }
+        interval = setInterval(() => {
+          const v = videoRef.current, wc = workRef.current;
+          if (!v || !wc || !v.videoWidth) return;
+          const sc = 160 / Math.max(v.videoWidth, v.videoHeight);
+          const w = Math.max(2, Math.round(v.videoWidth * sc)), h = Math.max(2, Math.round(v.videoHeight * sc));
+          wc.width = w; wc.height = h;
+          const ctx = wc.getContext("2d", { willReadFrequently: true });
+          ctx.drawImage(v, 0, 0, w, h);
+          const contour = detectContour(ctx.getImageData(0, 0, w, h).data, w, h, tol);
+          liveContour.current = contour;
+          setContourNorm(contour);
+        }, 350);
+      } catch (err) {
+        setCamError("Live camera isn't available here (permission or environment). Use trace mode instead — it opens your camera through the photo picker.");
+        setStage("mode");
+      }
+    })();
+    return () => { clearInterval(interval); streamRef.current?.getTracks().forEach((t) => t.stop()); };
+  }, [stage, tol]);
+
+  const captureLive = () => {
+    const v = videoRef.current;
+    if (!v || !v.videoWidth) return;
+    const c = document.createElement("canvas");
+    c.width = v.videoWidth; c.height = v.videoHeight;
+    c.getContext("2d").drawImage(v, 0, 0);
+    setPhoto(c.toDataURL("image/jpeg", 0.85));
+    setContourNorm(liveContour.current);
+    streamRef.current?.getTracks().forEach((t) => t.stop());
+    setStage("ref");
+  };
+
+  const handleFile = (e, forHeight) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (forHeight) { setHPhoto(reader.result); setHLines([]); }
+      else { setPhoto(reader.result); setContourNorm(null); setStage("ref"); }
+    };
+    reader.readAsDataURL(f);
+    e.target.value = "";
+  };
+
+  // reference line drawn -> compute scale; if live contour exists convert to cm now
+  const onRefLine = (line, box) => {
+    const px = Math.hypot(line.x2 - line.x1, line.y2 - line.y1);
+    const sc = refLen / px;
+    setScale(sc);
+    if (contourNorm) {
+      const pts = contourNorm.map((p) => ({ x: p.x * box.w * sc, y: p.y * box.h * sc }));
+      setShapeCm(centerPoly(rdp(pts, 0.15)));
+      setStage("height");
+    } else {
+      setStage("trace");
+    }
+  };
+
+  const onTraceDone = (pts, box) => {
+    if (!scale) return;
+    const cm = pts.map((p) => ({ x: p.x * scale, y: p.y * scale }));
+    setShapeCm(centerPoly(rdp(cm, 0.15)));
+  };
+
+  const onHeightLine = (line) => {
+    const next = [...hLines, line];
+    setHLines(next);
+    if (next.length === 2) {
+      const px = (l) => Math.hypot(l.x2 - l.x1, l.y2 - l.y1);
+      setHVal(+((px(next[1]) / px(next[0])) * refLen).toFixed(1));
+      setStage("height");
+    }
+  };
+
+  const save = () => {
+    onSave({ footprint: { type: "poly", pts: shapeCm, basePts: shapeCm, scale: 100 }, h: hVal, photo, heightPhoto: hPhoto });
+    // reset for the next pot, keep scanning
+    setPhoto(null); setContourNorm(null); setScale(null); setShapeCm(null);
+    setHVal(15); setHLines([]); setHPhoto(null); setStage("mode");
+    setSavedFlash(true); setTimeout(() => setSavedFlash(false), 1500);
+  };
+
+  const banner = (title, tip) => (
+    <div style={{ background: "var(--ink)", color: "#F6EFE6", borderRadius: 12, padding: "10px 14px", marginBottom: 10 }}>
+      <div style={{ fontFamily: "var(--display)", fontSize: 16 }}>{title}</div>
+      {tip && <div style={{ fontSize: 12.5, opacity: 0.85 }}>{tip}</div>}
+    </div>
+  );
+
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "rgba(30,22,16,0.55)", zIndex: 50, display: "flex", alignItems: "center", justifyContent: "center", padding: 14, backdropFilter: "blur(3px)" }}>
+      <div style={{ background: "var(--bisque)", borderRadius: 22, width: "min(560px, 100%)", maxHeight: "94vh", overflowY: "auto", padding: 22, border: "1.5px solid var(--line)", boxShadow: "0 30px 60px rgba(43,34,28,0.35)" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 12 }}>
+          <h2 style={{ fontFamily: "var(--display)", fontSize: 26, margin: 0 }}>
+            Scan a pot {savedFlash && <span style={{ fontSize: 14, color: "var(--glaze)", fontFamily: "var(--body)" }}>✓ saved</span>}
+          </h2>
+          <button onClick={onClose} style={btnGhost}>✕ close</button>
+        </div>
+
+        <input ref={fileRef} type="file" accept="image/*" capture="environment" onChange={(e) => handleFile(e, false)} style={{ display: "none" }} />
+        <input ref={hFileRef} type="file" accept="image/*" capture="environment" onChange={(e) => handleFile(e, true)} style={{ display: "none" }} />
+        <canvas ref={workRef} style={{ display: "none" }} />
+
+        {stage === "mode" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            {camError && <div style={{ background: "rgba(224,122,63,0.15)", border: "1px solid var(--ember)", borderRadius: 10, padding: "9px 12px", fontSize: 13 }}>{camError}</div>}
+            <button style={{ ...card, textAlign: "left", cursor: "pointer", fontFamily: "inherit" }} onClick={() => { setCamError(null); setStage("live"); }}>
+              <div style={{ fontFamily: "var(--display)", fontSize: 18, fontWeight: 700 }}>🎥 Active camera scan</div>
+              <div style={{ fontSize: 13, color: "var(--muted)", lineHeight: 1.5 }}>Point the camera straight down at the pot on a plain contrasting surface. The outline is detected live — capture when it hugs the pot.</div>
+            </button>
+            <button style={{ ...card, textAlign: "left", cursor: "pointer", fontFamily: "inherit" }} onClick={() => fileRef.current.click()}>
+              <div style={{ fontFamily: "var(--display)", fontSize: 18, fontWeight: 700 }}>✏️ Photo + trace by hand</div>
+              <div style={{ fontSize: 13, color: "var(--muted)", lineHeight: 1.5 }}>Take a top-down photo, then draw the pot's outline with your finger. Works for any shape — figure-8s, ovals, slab boxes.</div>
+            </button>
+            <div style={{ display: "flex", gap: 14, alignItems: "flex-end", flexWrap: "wrap" }}>
+              <Num label="Reference length" value={refLen} onChange={setRefLen} step={0.01} />
+              <div style={{ fontSize: 12, color: "var(--muted)", maxWidth: 250 }}>Place a reference card (credit card = 8.56 cm) beside the pot, in the same plane as its widest point.</div>
+            </div>
+          </div>
+        )}
+
+        {stage === "live" && (
+          <>
+            {banner("Live outline detection", "Hold the phone level, top-down. Adjust sensitivity until the teal outline matches the pot, then capture.")}
+            <div style={{ position: "relative", borderRadius: 14, overflow: "hidden", border: "1.5px solid var(--line)" }}>
+              <video ref={videoRef} playsInline muted style={{ width: "100%", display: "block" }} />
+              <svg style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }} viewBox="0 0 100 100" preserveAspectRatio="none">
+                {contourNorm && <polygon points={contourNorm.map((p) => `${p.x * 100},${p.y * 100}`).join(" ")} fill="rgba(62,107,98,0.25)" stroke="#3E6B62" strokeWidth={0.8} vectorEffect="non-scaling-stroke" />}
+              </svg>
+            </div>
+            <div style={{ display: "flex", gap: 12, alignItems: "center", marginTop: 10, flexWrap: "wrap" }}>
+              <label style={{ ...labelStyle, flex: 1, minWidth: 160 }}>
+                Sensitivity
+                <input type="range" min={20} max={90} value={tol} onChange={(e) => setTol(+e.target.value)} />
+              </label>
+              <button style={{ ...btnPrimary, opacity: contourNorm ? 1 : 0.5 }} disabled={!contourNorm} onClick={captureLive}>📸 Capture outline</button>
+              <button style={btnGhost} onClick={() => setStage("mode")}>back</button>
+            </div>
+          </>
+        )}
+
+        {stage === "ref" && photo && (
+          <>
+            {banner("Mark the reference", `Drag a line along the reference card's long edge (${refLen} cm).`)}
+            <MeasureSurface img={photo} mode="line" onLine={onRefLine} contourNorm={contourNorm} />
+            <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+              <button style={btnGhost} onClick={() => { setPhoto(null); setContourNorm(null); setStage("mode"); }}>retake</button>
+            </div>
+          </>
+        )}
+
+        {stage === "trace" && photo && (
+          <>
+            {banner(shapeCm ? "Outline captured" : "Trace the pot", shapeCm ? "Happy with the shape? Continue to height, or redraw." : "Draw around the pot's widest outline in one stroke — take your time, corners and waists included.")}
+            {!shapeCm ? (
+              <MeasureSurface img={photo} mode="trace" onTrace={onTraceDone} />
+            ) : (
+              <div style={{ display: "flex", justifyContent: "center", padding: 8, background: "#fff", borderRadius: 14, border: "1.5px solid var(--line)" }}>
+                <ShapePreview pts={shapeCm} />
+              </div>
+            )}
+            <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+              {shapeCm && <button style={btnPrimary} onClick={() => setStage("height")}>Use this shape →</button>}
+              <button style={btnGhost} onClick={() => setShapeCm(null)}>redraw</button>
+              <button style={btnGhost} onClick={() => { setPhoto(null); setShapeCm(null); setScale(null); setStage("mode"); }}>retake</button>
+            </div>
+          </>
+        )}
+
+        {stage === "height" && shapeCm && (
+          <>
+            {banner("Set the height", "A top-down scan can't see height — add it by photo or type it in.")}
+            <div style={{ display: "flex", justifyContent: "center", padding: 8, background: "#fff", borderRadius: 14, border: "1.5px solid var(--line)", marginBottom: 12 }}>
+              <ShapePreview pts={shapeCm} />
+            </div>
+            <div style={{ display: "flex", gap: 14, alignItems: "flex-end", flexWrap: "wrap" }}>
+              <Num label="Height" value={hVal} onChange={setHVal} step={0.1} min={0.1} />
+              <button style={btnGhost} onClick={() => { setHLines([]); hFileRef.current.click(); setStage("heightPhoto"); }}>📷 measure from a side photo</button>
+              <button style={btnPrimary} onClick={save}>Save & scan next →</button>
+            </div>
+            <p style={{ fontSize: 12, color: "var(--muted)", margin: "10px 0 0" }}>
+              Footprint: {describeFp({ type: "poly", pts: shapeCm })}. Everything stays editable in the pot's info panel.
+            </p>
+          </>
+        )}
+
+        {stage === "heightPhoto" && (
+          <>
+            {banner(hPhoto ? (hLines.length === 0 ? "1 · Mark the reference" : "2 · Mark the height") : "Take a side-on photo",
+              hPhoto ? (hLines.length === 0 ? `Drag along the reference card's long edge (${refLen} cm), in the pot's plane.` : "Drag from the pot's base to its top.") : "Photograph the pot from the side with the reference card beside it.")}
+            {hPhoto ? (
+              <>
+                <MeasureSurface img={hPhoto} mode="line" lines={hLines} onLine={onHeightLine} />
+                <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+                  <button style={btnGhost} onClick={() => setHLines(hLines.slice(0, -1))}>↩ undo line</button>
+                  <button style={btnGhost} onClick={() => { setHPhoto(null); hFileRef.current.click(); }}>retake</button>
+                  <button style={btnGhost} onClick={() => setStage("height")}>type it instead</button>
+                </div>
+              </>
+            ) : (
+              <button style={btnPrimary} onClick={() => hFileRef.current.click()}>📷 Open camera</button>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ShapePreview({ pts }) {
+  const fp = { type: "poly", pts };
+  const m = fpMaxDim(fp) || 1;
+  const s = 150 / m;
+  return (
+    <svg width={170} height={170} viewBox="-85 -85 170 170">
+      <path d={fpPath(fp, s)} fill="var(--glaze)" opacity={0.7} stroke="var(--ink)" strokeWidth={1.5} />
+      <text y={78} textAnchor="middle" fontSize={11} fill="var(--muted)" style={{ fontFamily: "var(--body)" }}>
+        {fpMaxDim(fp).toFixed(1)} cm across · {fpArea(fp).toFixed(0)} cm²
+      </text>
+    </svg>
+  );
+}
+
+/* ---------------- Pot info panel ---------------- */
+
+function InfoModal({ pot, label, onChange, onClose, onRemove }) {
+  const fp = pot.footprint;
+  const setFp = (patch) => onChange({ footprint: { ...fp, ...patch } });
+  const setOwner = (patch) => onChange({ owner: { ...pot.owner, ...patch } });
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "rgba(30,22,16,0.55)", zIndex: 50, display: "flex", alignItems: "center", justifyContent: "center", padding: 14, backdropFilter: "blur(3px)" }}>
+      <div style={{ background: "var(--bisque)", borderRadius: 22, width: "min(560px, 100%)", maxHeight: "94vh", overflowY: "auto", padding: 22, border: "1.5px solid var(--line)", boxShadow: "0 30px 60px rgba(43,34,28,0.35)" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 14 }}>
+          <h2 style={{ fontFamily: "var(--display)", fontSize: 26, margin: 0 }}>Pot information</h2>
+          <button onClick={onClose} style={btnGhost}>✕ close</button>
+        </div>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          {/* identity */}
+          <div style={card}>
+            <div style={{ display: "flex", gap: 14, alignItems: "center", flexWrap: "wrap" }}>
+              <FootprintThumb fp={fp} color={pot.color} size={64} />
+              <Txt label="Name" value={pot.name || ""} placeholder={label} onChange={(v) => onChange({ name: v || null })} />
+            </div>
+          </div>
+
+          {/* dimensions */}
+          <div style={card}>
+            <div style={{ fontFamily: "var(--display)", fontSize: 17, marginBottom: 10 }}>Dimensions</div>
+            <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "flex-end" }}>
+              {fp.type === "circle" && <Num label="Widest Ø" value={fp.dia} onChange={(v) => setFp({ dia: v })} step={0.1} min={0.1} />}
+              {fp.type === "rect" && (
+                <>
+                  <Num label="Width" value={fp.w} onChange={(v) => setFp({ w: v })} step={0.1} min={0.1} />
+                  <Num label="Depth" value={fp.d} onChange={(v) => setFp({ d: v })} step={0.1} min={0.1} />
+                </>
+              )}
+              {fp.type === "poly" && (
+                <label style={labelStyle}>
+                  Resize traced shape
+                  <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <input type="number" step={1} min={10} value={fp.scale ?? 100}
+                      onChange={(e) => {
+                        const pct = parseFloat(e.target.value) || 100;
+                        setFp({ scale: pct, pts: scalePoly(fp.basePts || fp.pts, pct / 100) });
+                      }} style={{ ...inputStyle, width: 80 }} />
+                    <span style={{ fontSize: 12, textTransform: "none" }}>%</span>
+                  </span>
+                </label>
+              )}
+              <Num label="Height" value={pot.h} onChange={(v) => onChange({ h: v })} step={0.1} min={0.1} />
+            </div>
+            <p style={{ fontSize: 12.5, color: "var(--muted)", margin: "10px 0 0" }}>
+              Footprint: {describeFp(fp)} · extruded to {pot.h} cm
+            </p>
+          </div>
+
+          {/* photos */}
+          {(pot.photo || pot.heightPhoto) && (
+            <div style={card}>
+              <div style={{ fontFamily: "var(--display)", fontSize: 17, marginBottom: 10 }}>Original capture</div>
+              <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                {pot.photo && (
+                  <figure style={{ margin: 0 }}>
+                    <img src={pot.photo} alt="top-down" style={{ width: 150, borderRadius: 12, border: "1.5px solid var(--line)", display: "block" }} />
+                    <figcaption style={{ fontSize: 11, color: "var(--muted)", marginTop: 3 }}>top-down</figcaption>
+                  </figure>
+                )}
+                {pot.heightPhoto && (
+                  <figure style={{ margin: 0 }}>
+                    <img src={pot.heightPhoto} alt="side" style={{ width: 150, borderRadius: 12, border: "1.5px solid var(--line)", display: "block" }} />
+                    <figcaption style={{ fontSize: 11, color: "var(--muted)", marginTop: 3 }}>side (height)</figcaption>
+                  </figure>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* owner details */}
+          <div style={card}>
+            <div style={{ fontFamily: "var(--display)", fontSize: 17, marginBottom: 10 }}>Owner details</div>
+            <div style={{ display: "flex", gap: 14, flexWrap: "wrap" }}>
+              <Txt label="Name" value={pot.owner.name} onChange={(v) => setOwner({ name: v })} placeholder="who made it" />
+              <Txt label="Contact" value={pot.owner.contact} onChange={(v) => setOwner({ contact: v })} placeholder="phone / email" />
+              <Txt label="Date" type="date" value={pot.owner.date} onChange={(v) => setOwner({ date: v })} width={140} />
+            </div>
+          </div>
+
+          {/* firing history */}
+          <div style={card}>
+            <div style={{ fontFamily: "var(--display)", fontSize: 17, marginBottom: 8 }}>Firing history</div>
+            {pot.firings.length === 0 ? (
+              <p style={{ fontSize: 13, color: "var(--muted)", margin: 0 }}>Not fired yet — dates are added automatically when you log a firing from the load plan.</p>
+            ) : (
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                {pot.firings.map((d, i) => (
+                  <span key={i} style={{ background: "var(--ink)", color: "var(--bisque)", borderRadius: 20, padding: "4px 12px", fontSize: 13, display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    🔥 {d}
+                    <button onClick={() => onChange({ firings: pot.firings.filter((_, j) => j !== i) })}
+                      style={{ background: "none", border: "none", color: "var(--bisque)", cursor: "pointer", fontSize: 13, padding: 0 }}>✕</button>
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <button onClick={() => { onRemove(); onClose(); }} style={{ ...btnGhost, color: "var(--clay)", borderColor: "var(--clay)", alignSelf: "flex-start" }}>
+            remove this pot
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ---------------- Shelf + stack drawings ---------------- */
+
+function ShelfSVG({ layer, kiln, index }) {
+  const W = kiln.shape === "round" ? kiln.dia : kiln.w;
+  const D = kiln.shape === "round" ? kiln.dia : kiln.d;
+  const s = 300 / Math.max(W, D);
+  const clipId = `lowerHalf${index}`;
+  const drawPost = (p, i, half) => (
+    <g key={(half ? "hp" : "p") + i} transform={`translate(${p.x * s} ${p.y * s}) rotate(45)`}>
+      <rect x={(-POST_SIDE / 2) * s} y={(-POST_SIDE / 2) * s} width={POST_SIDE * s} height={POST_SIDE * s}
+        fill={half ? "var(--glaze)" : "var(--ink)"} opacity={0.85} rx={1.5} />
+    </g>
+  );
+  const grp = (g, faded, pref) => g.pots.map((p, i) => (
+    <FootprintShape key={pref + p.id} fp={p.footprint} plc={g.placements[i]} s={s} color={p.color} faded={faded} label={p.label} />
+  ));
+  return (
+    <svg viewBox={`-6 -6 ${W * s + 12} ${D * s + 12}`} style={{ width: "100%", maxWidth: 340 }}>
+      <defs>
+        <clipPath id={clipId}><rect x={-6} y={(D / 2) * s} width={W * s + 12} height={(D / 2) * s + 6} /></clipPath>
+      </defs>
+      {kiln.shape === "round" ? (
+        <circle cx={(W * s) / 2} cy={(D * s) / 2} r={(W * s) / 2} fill="#EFE4D3" stroke="var(--ink)" strokeWidth={2.5} />
+      ) : (
+        <rect x={0} y={0} width={W * s} height={D * s} rx={6} fill="#EFE4D3" stroke="var(--ink)" strokeWidth={2.5} />
+      )}
+      {layer.kind === "split" && (
+        <>
+          {kiln.shape === "round" ? (
+            <circle cx={(W * s) / 2} cy={(D * s) / 2} r={(W * s) / 2} fill="var(--glaze)" opacity={0.13} clipPath={`url(#${clipId})`} />
+          ) : (
+            <rect x={0} y={(D / 2) * s} width={W * s} height={(D / 2) * s} fill="var(--glaze)" opacity={0.13} />
+          )}
+          <line x1={0} y1={(D / 2) * s} x2={W * s} y2={(D / 2) * s} stroke="var(--glaze)" strokeWidth={2} strokeDasharray="7 5" />
+          <text x={6} y={(D / 2) * s + 14} fill="var(--glaze)" fontSize={11} fontWeight={700} style={{ fontFamily: "var(--body)" }}>½ shelf — two tiers</text>
+        </>
+      )}
+      {layer.posts.map((p, i) => drawPost(p, i, false))}
+      {layer.kind === "split" && layer.halfPosts.map((p, i) => drawPost(p, i, true))}
+      {layer.kind === "split" ? (
+        <>
+          {grp(layer.tier1, true, "t1")}
+          {grp(layer.tall, false, "tall")}
+          {grp(layer.tier2, false, "t2")}
+        </>
+      ) : (
+        grp({ pots: layer.pots, placements: layer.placements }, false, "")
+      )}
+    </svg>
+  );
+}
+
+function StackSVG({ result, kiln }) {
+  const W = 120;
+  const s = 200 / kiln.height;
+  let z = kiln.height * s;
+  const rows = [];
+  z -= IN * s; rows.push({ type: "posts", y: z, h: IN * s });
+  for (const layer of result.layers) {
+    z -= SHELF_T * s; rows.push({ type: "shelf", y: z, h: SHELF_T * s });
+    const bandPx = (layer.band ?? layer.tallest + result.headroom) * s;
+    z -= bandPx; rows.push({ type: "pots", y: z, h: bandPx, layer });
+  }
+  return (
+    <svg viewBox={`0 0 ${W} 210`} style={{ width: 130 }}>
+      <rect x={8} y={4} width={W - 16} height={kiln.height * s} fill="#EFE4D3" stroke="var(--ink)" strokeWidth={2} rx={4} />
+      {rows.map((r, i) =>
+        r.type === "shelf" ? (
+          <rect key={i} x={12} y={r.y + 4} width={W - 24} height={Math.max(2, r.h)} fill="var(--ink)" />
+        ) : r.type === "posts" ? (
+          <g key={i}>
+            <rect x={20} y={r.y + 4} width={5} height={r.h} fill="var(--ink)" opacity={0.7} />
+            <rect x={W - 25} y={r.y + 4} width={5} height={r.h} fill="var(--ink)" opacity={0.7} />
+          </g>
+        ) : (
+          <g key={i}>
+            {layerAllPots(r.layer).slice(0, 4).map((p, j) => (
+              <rect key={j} x={18 + j * 22} y={r.y + 4 + (r.h - p.h * s)} width={16} height={p.h * s} rx={3} fill={p.color} opacity={0.85} />
+            ))}
+          </g>
+        )
+      )}
+    </svg>
+  );
+}
+
+/* ---------------- Main App ---------------- */
+
+let potCounter = 0;
+
+export default function KilnLoadingPlanner() {
+  const [tab, setTab] = useState("pots");
+  const [pots, setPots] = useState([]);
+  const [scanOpen, setScanOpen] = useState(false);
+  const [infoId, setInfoId] = useState(null);
+  const [customKilns, setCustomKilns] = useState([]);
+  const [kilnId, setKilnId] = useState(null);
+  const [addingKiln, setAddingKiln] = useState(false);
+  const [newKiln, setNewKiln] = useState({ name: "", shape: "round", dia: 45, w: 40, d: 40, height: 45 });
+  const [gap, setGap] = useState(0.6);
+  const [headroom, setHeadroom] = useState(1.0);
+  const [halfShelves, setHalfShelves] = useState(false);
+  const [manual, setManual] = useState({ name: "", type: "circle", dia: 12, w: 12, d: 12, h: 15 });
+  const [fireDate, setFireDate] = useState(today());
+  const [firingLog, setFiringLog] = useState([]);
+
+  const allKilns = [...PRESET_KILNS, ...customKilns];
+  const kiln = allKilns.find((k) => k.id === kilnId) || null;
+
+  const addPot = ({ footprint, h, photo = null, heightPhoto = null, name = null }) => {
+    potCounter++;
+    setPots((p) => [...p, {
+      id: "pot" + potCounter + "_" + Date.now(), name: name || null,
+      footprint, h, photo, heightPhoto,
+      owner: { name: "", contact: "", date: today() },
+      firings: [],
+      color: POT_COLORS[(potCounter - 1) % POT_COLORS.length],
+    }]);
+  };
+  const updatePot = (id, patch) => setPots((ps) => ps.map((p) => (p.id === id ? { ...p, ...patch } : p)));
+  const removePot = (id) => setPots((ps) => ps.filter((p) => p.id !== id));
+
+  // duplicates named base(1), base(2), ...
+  const duplicatePot = (pot, idx) => {
+    const base = (pot.name || `#${idx + 1}`).replace(/\(\d+\)$/, "");
+    const names = new Set(pots.map((q, i) => q.name || `#${i + 1}`));
+    let n = 1;
+    while (names.has(`${base}(${n})`)) n++;
+    addPot({
+      footprint: JSON.parse(JSON.stringify(pot.footprint)), h: pot.h,
+      photo: pot.photo, heightPhoto: pot.heightPhoto, name: `${base}(${n})`,
+    });
+  };
+
+  const labeledPots = useMemo(() => pots.map((p, i) => ({ ...p, label: p.name || `#${i + 1}` })), [pots]);
+
+  const result = useMemo(() => {
+    if (!kiln || pots.length === 0) return null;
+    const r = planLoad(labeledPots, kiln, { gap, headroom, halfShelves });
+    r.headroom = headroom;
+    return r;
+  }, [labeledPots, kiln, gap, headroom, halfShelves]);
+
+  const shelfArea = kiln ? (kiln.shape === "round" ? Math.PI * (kiln.dia / 2) ** 2 : kiln.w * kiln.d) : 1;
+
+  const logFiring = () => {
+    if (!result || !kiln) return;
+    const ids = new Set(result.layers.flatMap((l) => layerAllPots(l).map((p) => p.id)));
+    setPots((ps) => ps.map((p) => (ids.has(p.id) ? { ...p, firings: [...p.firings, fireDate] } : p)));
+    setFiringLog((log) => [{ date: fireDate, kiln: kiln.name, count: ids.size }, ...log]);
+  };
+
+  const infoPot = pots.find((p) => p.id === infoId);
+  const infoIdx = pots.findIndex((p) => p.id === infoId);
+
+  // floating action for the current tab
+  let fab = null;
+  if (tab === "pots" && pots.length > 0) fab = <button style={btnGlaze} onClick={() => setTab("kiln")}>Done scanning → choose kiln</button>;
+  else if (tab === "kiln" && kiln) fab = <button style={btnGlaze} onClick={() => setTab("plan")}>Optimize load →</button>;
+  else if (tab === "plan" && result && result.layers.length > 0)
+    fab = (
+      <span style={{ display: "flex", gap: 8, alignItems: "center", background: "var(--bisque)", border: "1.5px solid var(--line)", borderRadius: 14, padding: 6, boxShadow: "0 8px 24px rgba(43,34,28,0.25)" }}>
+        <input type="date" value={fireDate} onChange={(e) => setFireDate(e.target.value)} style={{ ...inputStyle, width: 140, padding: "8px" }} />
+        <button style={btnPrimary} onClick={logFiring}>🔥 Log firing</button>
+      </span>
+    );
+
+  return (
+    <div style={{ minHeight: "100vh", background: "var(--bisque)", color: "var(--ink)", fontFamily: "var(--body)" }}>
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,700;9..144,900&family=Albert+Sans:wght@400;600;700&display=swap');
+        :root {
+          --clay: #B54A24; --ember: #E07A3F; --bisque: #F6EFE6; --ink: #2B221C;
+          --line: #D8C9B2; --muted: #7A6B5C; --glaze: #3E6B62;
+          --display: 'Fraunces', serif; --body: 'Albert Sans', sans-serif;
+        }
+        * { box-sizing: border-box; }
+        button:active { transform: translateY(1px); }
+      `}</style>
+
+      <header style={{ padding: "26px 18px 14px", maxWidth: 760, margin: "0 auto" }}>
+        <div style={{ display: "flex", alignItems: "baseline", gap: 10 }}>
+          <div style={{ width: 34, height: 34, borderRadius: "50% 50% 8px 8px", background: "linear-gradient(160deg, var(--ember), var(--clay))", border: "2px solid var(--ink)", flexShrink: 0 }} />
+          <h1 style={{ fontFamily: "var(--display)", fontWeight: 900, fontSize: "clamp(26px, 6vw, 38px)", margin: 0, letterSpacing: "-0.02em" }}>Kiln Loader</h1>
+          <span style={{ fontSize: 12, color: "var(--muted)", letterSpacing: "0.14em", textTransform: "uppercase" }}>pack · stack · fire</span>
+        </div>
+        <nav style={{ display: "flex", gap: 6, marginTop: 16, background: "#EDE1CE", padding: 5, borderRadius: 14, border: "1.5px solid var(--line)" }}>
+          {[["pots", `Pots (${pots.length})`], ["kiln", kiln ? "Kiln ✓" : "Kiln"], ["plan", "Load plan"]].map(([id, label]) => (
+            <button key={id} onClick={() => setTab(id)} style={{
+              flex: 1, padding: "10px 6px", borderRadius: 10, border: "none", cursor: "pointer",
+              fontFamily: "var(--body)", fontWeight: 700, fontSize: 14,
+              background: tab === id ? "var(--ink)" : "transparent",
+              color: tab === id ? "var(--bisque)" : "var(--ink)",
+            }}>{label}</button>
+          ))}
+        </nav>
+      </header>
+
+      <main style={{ maxWidth: 760, margin: "0 auto", padding: "6px 18px 130px" }}>
+
+        {/* ============ POTS TAB ============ */}
+        {tab === "pots" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <button style={{ ...btnPrimary, width: "100%" }} onClick={() => setScanOpen(true)}>📷 Scan a pot — live detect or trace</button>
+
+            {/* half shelf toggle */}
+            <button onClick={() => setHalfShelves(!halfShelves)} style={{
+              ...card, cursor: "pointer", fontFamily: "inherit", textAlign: "left",
+              display: "flex", alignItems: "center", gap: 12,
+              borderColor: halfShelves ? "var(--glaze)" : "var(--line)",
+              borderWidth: halfShelves ? 2 : 1.5,
+              background: halfShelves ? "#F0F5F3" : "#fff",
+            }}>
+              <div style={{ width: 46, height: 26, borderRadius: 13, flexShrink: 0, position: "relative", background: halfShelves ? "var(--glaze)" : "#D8C9B2", transition: "background 0.15s" }}>
+                <div style={{ position: "absolute", top: 3, left: halfShelves ? 23 : 3, width: 20, height: 20, borderRadius: "50%", background: "#fff", transition: "left 0.15s", boxShadow: "0 1px 3px rgba(0,0,0,0.3)" }} />
+              </div>
+              <div>
+                <div style={{ fontWeight: 700, fontSize: 15, color: "var(--ink)" }}>My studio has half kiln shelves</div>
+                <div style={{ fontSize: 12.5, color: "var(--muted)", lineHeight: 1.5 }}>
+                  Allows split layers: half a shelf holds one tier of tall pots, the other half double-stacks two tiers of short pots under a ½ shelf.
+                </div>
+              </div>
+            </button>
+
+            {/* manual add */}
+            <div style={card}>
+              <div style={{ fontFamily: "var(--display)", fontSize: 17, marginBottom: 10 }}>Add manually</div>
+              <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
+                <Txt label="Name" value={manual.name} placeholder="e.g. Vase A" width={110} onChange={(v) => setManual({ ...manual, name: v })} />
+                <label style={labelStyle}>
+                  Shape
+                  <select value={manual.type} onChange={(e) => setManual({ ...manual, type: e.target.value })} style={{ ...inputStyle, padding: "9px 10px", fontSize: 14 }}>
+                    <option value="circle">Round</option>
+                    <option value="rect">Rectangular</option>
+                  </select>
+                </label>
+                {manual.type === "circle" ? (
+                  <Num label="Widest Ø" value={manual.dia} onChange={(v) => setManual({ ...manual, dia: v })} width={74} />
+                ) : (
+                  <>
+                    <Num label="Width" value={manual.w} onChange={(v) => setManual({ ...manual, w: v })} width={70} />
+                    <Num label="Depth" value={manual.d} onChange={(v) => setManual({ ...manual, d: v })} width={70} />
+                  </>
+                )}
+                <Num label="Height" value={manual.h} onChange={(v) => setManual({ ...manual, h: v })} width={70} />
+                <button style={btnGhost} onClick={() => {
+                  const fp = manual.type === "circle" ? { type: "circle", dia: manual.dia } : { type: "rect", w: manual.w, d: manual.d };
+                  addPot({ footprint: fp, h: manual.h, name: manual.name || null });
+                  setManual({ ...manual, name: "" });
+                }}>+ add pot</button>
+              </div>
+            </div>
+
+            {/* pot list */}
+            {pots.length === 0 ? (
+              <p style={{ color: "var(--muted)", textAlign: "center", padding: "18px 0" }}>
+                No pots yet — scan or add your first piece. Each pot is stored as its top-down footprint extruded to its height, so figure-8s and slab boxes pack as themselves, not as fat cylinders.
+              </p>
+            ) : (
+              pots.map((p, i) => (
+                <div key={p.id} style={{ ...card, display: "flex", gap: 12, alignItems: "center", padding: "12px 16px" }}>
+                  {p.photo ? (
+                    <img src={p.photo} alt="" style={{ width: 46, height: 46, objectFit: "cover", borderRadius: 10, border: "1.5px solid var(--line)", flexShrink: 0 }} />
+                  ) : (
+                    <FootprintThumb fp={p.footprint} color={p.color} />
+                  )}
+                  <div style={{ fontFamily: "var(--display)", fontSize: 17, fontWeight: 700, flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {p.name || `#${i + 1}`}
+                    {p.firings.length > 0 && <span style={{ fontSize: 11, color: "var(--muted)", fontFamily: "var(--body)", fontWeight: 400 }}> · 🔥{p.firings.length}</span>}
+                  </div>
+                  <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                    <button onClick={() => setInfoId(p.id)} style={{ ...btnGhost, padding: "7px 12px" }}>ℹ info</button>
+                    <button onClick={() => duplicatePot(p, i)} style={{ ...btnGhost, padding: "7px 12px", color: "var(--glaze)", borderColor: "var(--glaze)" }} title="Duplicate — for mass-produced pieces">⧉</button>
+                    <button onClick={() => removePot(p.id)} style={{ ...btnGhost, padding: "7px 12px", color: "var(--clay)", borderColor: "var(--clay)" }}>✕</button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {/* ============ KILN TAB ============ */}
+        {tab === "kiln" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <p style={{ color: "var(--muted)", fontSize: 13.5, margin: "2px 0 4px" }}>
+              Interior dimensions shown (approximate for presets — verify against your manual, or add a custom kiln).
+            </p>
+            {allKilns.map((k) => (
+              <button key={k.id} onClick={() => setKilnId(k.id)} style={{
+                ...card, textAlign: "left", cursor: "pointer", fontFamily: "inherit",
+                borderColor: kilnId === k.id ? "var(--clay)" : "var(--line)",
+                borderWidth: kilnId === k.id ? 2.5 : 1.5,
+                background: kilnId === k.id ? "#FCF3E8" : "#fff",
+                display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10,
+              }}>
+                <div>
+                  <div style={{ fontFamily: "var(--display)", fontSize: 17, fontWeight: 700 }}>{k.name}</div>
+                  <div style={{ fontSize: 13, color: "var(--muted)" }}>
+                    {k.shape === "round" ? `⌀ ${cmIn(k.dia)}` : `${k.w}×${k.d} cm`} — height {cmIn(k.height)}
+                  </div>
+                </div>
+                {kilnId === k.id && <span style={{ color: "var(--clay)", fontWeight: 800, fontSize: 20 }}>✓</span>}
+              </button>
+            ))}
+
+            {!addingKiln ? (
+              <button style={btnGhost} onClick={() => setAddingKiln(true)}>+ Add my kiln model</button>
+            ) : (
+              <div style={{ ...card, background: "#FCF3E8" }}>
+                <div style={{ fontFamily: "var(--display)", fontSize: 17, marginBottom: 10 }}>Custom kiln (interior dimensions)</div>
+                <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
+                  <Txt label="Model name" value={newKiln.name} placeholder="e.g. My Cromartie" onChange={(v) => setNewKiln({ ...newKiln, name: v })} />
+                  <label style={labelStyle}>
+                    Chamber shape
+                    <select value={newKiln.shape} onChange={(e) => setNewKiln({ ...newKiln, shape: e.target.value })} style={{ ...inputStyle, padding: "9px 10px", fontSize: 14 }}>
+                      <option value="round">Round / octagonal (top loader)</option>
+                      <option value="rect">Rectangular (front loader)</option>
+                    </select>
+                  </label>
+                  {newKiln.shape === "round"
+                    ? <Num label="Interior Ø" value={newKiln.dia} onChange={(v) => setNewKiln({ ...newKiln, dia: v })} />
+                    : (<><Num label="Width" value={newKiln.w} onChange={(v) => setNewKiln({ ...newKiln, w: v })} />
+                        <Num label="Depth" value={newKiln.d} onChange={(v) => setNewKiln({ ...newKiln, d: v })} /></>)}
+                  <Num label="Interior height" value={newKiln.height} onChange={(v) => setNewKiln({ ...newKiln, height: v })} />
+                  <button style={btnPrimary} onClick={() => {
+                    const id = "custom" + Date.now();
+                    setCustomKilns((c) => [...c, { ...newKiln, id, name: newKiln.name || "My kiln" }]);
+                    setKilnId(id); setAddingKiln(false);
+                  }}>Save kiln</button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ============ PLAN TAB ============ */}
+        {tab === "plan" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ ...card, display: "flex", gap: 16, flexWrap: "wrap", alignItems: "flex-end" }}>
+              <Num label="Gap between pots" value={gap} onChange={setGap} step={0.5} min={0} />
+              <Num label="Headroom above pots" value={headroom} onChange={setHeadroom} step={0.5} min={0} />
+              <div style={{ fontSize: 12, color: "var(--muted)", maxWidth: 240 }}>
+                Fixed rules: 4 posts per supporting shelf (1″×1″, in the same four spots on every layer, stacked directly above the bottom risers) · shelves 1″ thick · every pot ≥ 1″ from the kiln wall · bottom layer reserves a 4–5″ band for tall pots.
+              </div>
+            </div>
+
+            {!kiln && <p style={{ color: "var(--muted)", textAlign: "center" }}>Choose a kiln first (Kiln tab).</p>}
+            {kiln && pots.length === 0 && <p style={{ color: "var(--muted)", textAlign: "center" }}>Add some pots first (Pots tab).</p>}
+
+            {result && (
+              <>
+                <div style={{ ...card, background: "var(--ink)", color: "var(--bisque)", display: "flex", gap: 20, flexWrap: "wrap", alignItems: "center" }}>
+                  <StackSVG result={result} kiln={kiln} />
+                  <div style={{ flex: 1, minWidth: 190 }}>
+                    <div style={{ fontFamily: "var(--display)", fontSize: 22, fontWeight: 700 }}>{kiln.name}</div>
+                    <div style={{ fontSize: 14, opacity: 0.9, lineHeight: 1.7 }}>
+                      <b>{result.layers.length}</b> shelf layer{result.layers.length !== 1 && "s"}
+                      {result.layers.some((l) => l.kind === "split") && <> (incl. {result.layers.filter((l) => l.kind === "split").length} split)</>} ·{" "}
+                      <b>{result.layers.reduce((n, l) => n + layerAllPots(l).length, 0)}</b> of {pots.length} pots placed<br />
+                      Height used: <b>{result.usedHeight.toFixed(1)}</b> / {kiln.height} cm ({Math.min(100, (result.usedHeight / kiln.height) * 100).toFixed(0)}%)
+                    </div>
+                    {(result.overflow.length > 0 || result.unplaceable.length > 0) && (
+                      <div style={{ marginTop: 8, background: "rgba(224,122,63,0.2)", border: "1px solid var(--ember)", borderRadius: 10, padding: "8px 10px", fontSize: 13 }}>
+                        {result.overflow.length > 0 && <div>⚠ {result.overflow.reduce((n, l) => n + layerAllPots(l).length, 0)} pot(s) don't fit in the remaining height — second firing needed: {result.overflow.flatMap((l) => layerAllPots(l).map((p) => p.label)).join(", ")}</div>}
+                        {result.unplaceable.length > 0 && <div>⚠ Too large for this kiln: {result.unplaceable.map((p) => p.label).join(", ")}</div>}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {result.layers.map((layer, i) => {
+                  const all = layerAllPots(layer);
+                  const potArea = all.reduce((a, p) => a + fpArea(p.footprint), 0);
+                  return (
+                    <div key={i} style={card}>
+                      <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
+                        <div style={{ fontFamily: "var(--display)", fontSize: 19, fontWeight: 700 }}>
+                          Shelf {i + 1} {layer.kind === "split" && <span style={{ fontSize: 12, background: "var(--glaze)", color: "#fff", borderRadius: 8, padding: "2px 8px", verticalAlign: "middle", fontFamily: "var(--body)" }}>SPLIT</span>}{layer.isBottom && <span style={{ fontSize: 12, background: "var(--clay)", color: "#fff", borderRadius: 8, padding: "2px 8px", verticalAlign: "middle", fontFamily: "var(--body)", marginLeft: 4 }}>BOTTOM · ≥4″ band</span>}{" "}
+                          <span style={{ fontSize: 13, color: "var(--muted)", fontFamily: "var(--body)", fontWeight: 400 }}>(bottom{i === result.layers.length - 1 ? " → top" : ""})</span>
+                        </div>
+                        <div style={{ fontSize: 12.5, color: "var(--muted)", textAlign: "right" }}>
+                          {layer.kind === "split"
+                            ? <>{all.length} pots · tall side {layer.tall.pots.length} · lower tier {layer.tier1.pots.length} (dashed) + upper tier {layer.tier2.pots.length} on ½ shelf<br /></>
+                            : <>{all.length} pots · tallest {layer.tallest} cm · shelf area used {((potArea / shelfArea) * 100).toFixed(0)}%<br /></>}
+                          {layer.hasPostsAbove ? `posts on this shelf: stack to ${(layer.band ?? layer.tallest + result.headroom).toFixed(1)} cm, same 4 spots as below` : "top layer — no posts needed"}
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", justifyContent: "center" }}>
+                        <ShelfSVG layer={layer} kiln={kiln} index={i} />
+                      </div>
+                    </div>
+                  );
+                })}
+
+                <p style={{ fontSize: 12, color: "var(--muted)", textAlign: "center", lineHeight: 1.6 }}>
+                  ▪ black squares = full-height 1″×1″ posts{halfShelves && <> · <span style={{ color: "var(--glaze)" }}>▪ teal squares = ½-shelf posts</span></>} · every piece keeps ≥ {gap} cm from everything.<br />
+                  {halfShelves && "On split shelves: dashed pots = lower tier (load first), solid pots in the shaded zone sit on the ½ shelf. "}
+                  Rotations are chosen automatically — check each piece's angle against the drawing when loading.
+                </p>
+
+                {firingLog.length > 0 && (
+                  <div style={card}>
+                    <div style={{ fontFamily: "var(--display)", fontSize: 17, marginBottom: 8 }}>Firing log</div>
+                    {firingLog.map((f, i) => (
+                      <div key={i} style={{ fontSize: 13.5, padding: "6px 0", borderBottom: i < firingLog.length - 1 ? "1px solid var(--line)" : "none" }}>
+                        🔥 <b>{f.date}</b> — {f.kiln}, {f.count} pots (dates added to each pot's info)
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+      </main>
+
+      {/* floating action bar */}
+      {fab && (
+        <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, display: "flex", justifyContent: "center", padding: "24px 16px 18px", pointerEvents: "none", background: "linear-gradient(transparent, rgba(246,239,230,0.96) 60%)", zIndex: 40 }}>
+          <div style={{ pointerEvents: "auto" }}>{fab}</div>
+        </div>
+      )}
+
+      {scanOpen && <ScanModal onClose={() => setScanOpen(false)} onSave={(pot) => addPot(pot)} />}
+      {infoPot && (
+        <InfoModal
+          pot={infoPot}
+          label={`#${infoIdx + 1}`}
+          onChange={(patch) => updatePot(infoPot.id, patch)}
+          onClose={() => setInfoId(null)}
+          onRemove={() => removePot(infoPot.id)}
+        />
+      )}
+    </div>
+  );
+}
