@@ -110,6 +110,209 @@ function rdp(pts, eps) {
   return pts.filter((_, i) => keep[i]);
 }
 
+/* ---------------- Ink-to-shape recognition ----------------
+   Works in screen pixels on a hand-drawn closed stroke. Fits a circle,
+   an ellipse and a minimum-area rectangle, scores each fit, and
+   recommends the best one (or a smoothed free-form when nothing fits). */
+
+// If the stroke overshoots its start, cut the extra tail.
+function trimOvershoot(pts) {
+  if (pts.length < 12) return pts;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const p of pts) { minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x); minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y); }
+  const size = Math.max(maxX - minX, maxY - minY);
+  const from = Math.floor(pts.length * 0.7);
+  let best = -1, bestD = Infinity;
+  for (let i = from; i < pts.length; i++) {
+    const d = Math.hypot(pts[i].x - pts[0].x, pts[i].y - pts[0].y);
+    if (d < bestD) { bestD = d; best = i; }
+  }
+  return best > 0 && bestD < size * 0.08 ? pts.slice(0, best + 1) : pts;
+}
+
+// Evenly spaced points around the closed outline (removes drawing-speed bias).
+function resampleClosed(pts, n) {
+  const ring = [...pts, pts[0]];
+  const seg = [];
+  let total = 0;
+  for (let i = 0; i < ring.length - 1; i++) {
+    const d = Math.hypot(ring[i + 1].x - ring[i].x, ring[i + 1].y - ring[i].y);
+    seg.push(d); total += d;
+  }
+  if (total === 0) return pts.slice();
+  const step = total / n, out = [];
+  let i = 0, acc = 0;
+  for (let k = 0; k < n; k++) {
+    const target = k * step;
+    while (i < seg.length - 1 && acc + seg[i] < target) { acc += seg[i]; i++; }
+    const t = seg[i] ? Math.min(1, Math.max(0, (target - acc) / seg[i])) : 0;
+    out.push({ x: ring[i].x + (ring[i + 1].x - ring[i].x) * t, y: ring[i].y + (ring[i + 1].y - ring[i].y) * t });
+  }
+  return out;
+}
+
+function convexHull(pts) {
+  const p = [...pts].sort((a, b) => a.x - b.x || a.y - b.y);
+  const cross = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+  const lower = [], upper = [];
+  for (const q of p) { while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], q) <= 0) lower.pop(); lower.push(q); }
+  for (let i = p.length - 1; i >= 0; i--) { const q = p[i]; while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], q) <= 0) upper.pop(); upper.push(q); }
+  upper.pop(); lower.pop();
+  return lower.concat(upper);
+}
+
+function minAreaRect(pts) {
+  const hull = convexHull(pts);
+  let best = null;
+  for (let i = 0; i < hull.length; i++) {
+    const a = hull[i], b = hull[(i + 1) % hull.length];
+    const ang = Math.atan2(b.y - a.y, b.x - a.x);
+    const c = Math.cos(ang), s = Math.sin(ang);
+    let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+    for (const p of hull) {
+      const u = p.x * c + p.y * s, v = -p.x * s + p.y * c;
+      minU = Math.min(minU, u); maxU = Math.max(maxU, u); minV = Math.min(minV, v); maxV = Math.max(maxV, v);
+    }
+    const area = (maxU - minU) * (maxV - minV);
+    if (!best || area < best.area) {
+      const cu = (minU + maxU) / 2, cv = (minV + maxV) / 2;
+      best = { area, w: maxU - minU, h: maxV - minV, angle: ang, cx: cu * c - cv * s, cy: cu * s + cv * c };
+    }
+  }
+  return best;
+}
+
+function polyAreaAbs(pts) {
+  let a = 0;
+  for (let i = 0; i < pts.length; i++) { const q = pts[(i + 1) % pts.length]; a += pts[i].x * q.y - q.x * pts[i].y; }
+  return Math.abs(a) / 2;
+}
+
+const ellipsePoints = (cx, cy, a, b, ang, n = 72) => {
+  const c = Math.cos(ang), s = Math.sin(ang), out = [];
+  for (let k = 0; k < n; k++) {
+    const t = (2 * Math.PI * k) / n, u = a * Math.cos(t), v = b * Math.sin(t);
+    out.push({ x: cx + u * c - v * s, y: cy + u * s + v * c });
+  }
+  return out;
+};
+
+const rectPoints = (r) => {
+  const c = Math.cos(r.angle), s = Math.sin(r.angle);
+  return [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([i, j]) => {
+    const u = (i * r.w) / 2, v = (j * r.h) / 2;
+    return { x: r.cx + u * c - v * s, y: r.cy + u * s + v * c };
+  });
+};
+
+const toCmPoly = (pxPts, scale) => {
+  const pts = centerPoly(pxPts.map((p) => ({ x: p.x * scale, y: p.y * scale })));
+  return { type: "poly", pts, basePts: pts, scale: 100 };
+};
+
+/**
+ * Returns { recommended, options: [{kind, label(scale), outline(px), toFp(scale)}] }
+ * kind: circle | oval | rect | smooth | raw
+ */
+function recognizeShape(stroke) {
+  const trimmed = trimOvershoot(stroke);
+  const P = resampleClosed(trimmed, 96);
+  const n = P.length;
+  const mx = P.reduce((s, p) => s + p.x, 0) / n, my = P.reduce((s, p) => s + p.y, 0) / n;
+
+  // circle fit
+  const dists = P.map((p) => Math.hypot(p.x - mx, p.y - my));
+  const r = dists.reduce((s, d) => s + d, 0) / n;
+  const circleErr = dists.reduce((s, d) => s + Math.abs(d - r), 0) / n / r;
+
+  // ellipse fit: principal axes, then least squares for the two radii
+  let sxx = 0, syy = 0, sxy = 0;
+  for (const p of P) { const dx = p.x - mx, dy = p.y - my; sxx += dx * dx; syy += dy * dy; sxy += dx * dy; }
+  const theta = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+  const ct = Math.cos(theta), st = Math.sin(theta);
+  let s40 = 0, s22 = 0, s04 = 0, s20 = 0, s02 = 0;
+  const uv = P.map((p) => {
+    const dx = p.x - mx, dy = p.y - my;
+    const u = dx * ct + dy * st, v = -dx * st + dy * ct;
+    s40 += u ** 4; s22 += u * u * v * v; s04 += v ** 4; s20 += u * u; s02 += v * v;
+    return [u, v];
+  });
+  const det = s40 * s04 - s22 * s22;
+  let A = det ? (s20 * s04 - s02 * s22) / det : 0;
+  let B = det ? (s40 * s02 - s22 * s20) / det : 0;
+  let ea = r, eb = r, ellErr = circleErr;
+  if (A > 0 && B > 0) {
+    ea = 1 / Math.sqrt(A); eb = 1 / Math.sqrt(B);
+    ellErr = uv.reduce((s, [u, v]) => s + Math.abs(Math.sqrt(u * u * A + v * v * B) - 1), 0) / n;
+  }
+  const axisRatio = Math.min(ea, eb) / Math.max(ea, eb);
+
+  // rectangle fit
+  const rect = minAreaRect(P);
+  const rc = Math.cos(rect.angle), rs = Math.sin(rect.angle);
+  let rectDist = 0;
+  for (const p of P) {
+    const dx = p.x - rect.cx, dy = p.y - rect.cy;
+    const ex = Math.abs(dx * rc + dy * rs) - rect.w / 2, ey = Math.abs(-dx * rs + dy * rc) - rect.h / 2;
+    rectDist += ex > 0 || ey > 0 ? Math.hypot(Math.max(ex, 0), Math.max(ey, 0)) : -Math.max(ex, ey);
+  }
+  const rectErr = rectDist / n / Math.sqrt(rect.area);
+  const rectFill = polyAreaAbs(P) / rect.area;
+  const isSquare = Math.abs(rect.w - rect.h) / Math.max(rect.w, rect.h) < 0.1;
+  const sq = (rect.w + rect.h) / 2;
+  const rectFinal = isSquare ? { ...rect, w: sq, h: sq } : rect;
+
+  // smoothed free-form: circular moving average, then simplify
+  const W = 3, smooth = [];
+  for (let i = 0; i < n; i++) {
+    let x = 0, y = 0;
+    for (let k = -W; k <= W; k++) { const q = P[(i + k + n) % n]; x += q.x; y += q.y; }
+    smooth.push({ x: x / (2 * W + 1), y: y / (2 * W + 1) });
+  }
+  const smoothPts = rdp([...smooth, smooth[0]], 0.8).slice(0, -1);
+  const rawPts = rdp([...trimmed, trimmed[0]], 1.5).slice(0, -1);
+
+  // pick the recommendation. Circles, ovals and rectangles are convex, so a
+  // stroke with an inward waist (figure-8, kidney) must stay free-form:
+  // snapping it would fill the waist and overstate the footprint.
+  const solidity = polyAreaAbs(P) / polyAreaAbs(convexHull(P));
+  const convex = solidity >= 0.95;
+  let recommended = "smooth";
+  const circleOk = convex && circleErr < 0.06 && axisRatio >= 0.9;
+  const ovalOk = convex && ellErr < 0.045;
+  const rectOk = convex && rectErr < 0.045 && rectFill >= 0.9;
+  if (rectOk && (!ovalOk || rectErr < ellErr * 0.75)) recommended = "rect";
+  else if (circleOk) recommended = "circle";
+  else if (ovalOk) recommended = "oval";
+
+  const big = Math.max(ea, eb), small = Math.min(ea, eb);
+  const options = [
+    {
+      kind: "circle",
+      label: (sc) => `Circle ⌀ ${(2 * r * sc).toFixed(1)} cm`,
+      outline: ellipsePoints(mx, my, r, r, 0),
+      toFp: (sc) => ({ type: "circle", dia: +(2 * r * sc).toFixed(2) }),
+    },
+    {
+      kind: "oval",
+      label: (sc) => `Oval ${(2 * big * sc).toFixed(1)} × ${(2 * small * sc).toFixed(1)} cm`,
+      outline: ellipsePoints(mx, my, ea, eb, theta),
+      toFp: (sc) => toCmPoly(ellipsePoints(0, 0, big, small, 0), sc),
+    },
+    {
+      kind: "rect",
+      label: (sc) => (isSquare
+        ? `Square ${(sq * sc).toFixed(1)} cm`
+        : `Rectangle ${(rect.w * sc).toFixed(1)} × ${(rect.h * sc).toFixed(1)} cm`),
+      outline: rectPoints(rectFinal),
+      toFp: (sc) => ({ type: "rect", w: +(rectFinal.w * sc).toFixed(2), d: +(rectFinal.h * sc).toFixed(2) }),
+    },
+    { kind: "smooth", label: () => "Smoothed free-form", outline: smoothPts, toFp: (sc) => toCmPoly(smoothPts, sc) },
+    { kind: "raw", label: () => "As drawn", outline: rawPts, toFp: (sc) => toCmPoly(rawPts, sc) },
+  ];
+  return { recommended, options, fit: { circleErr, ellErr, rectErr, rectFill, axisRatio } };
+}
+
 /* ---------------- Raster nesting engine ----------------
    Every footprint is rasterised at RES cm/cell, dilated by gap/2
    (a disk kernel), and placed greedily onto an occupancy grid.
@@ -571,7 +774,7 @@ function detectContour(data, w, h, tol) {
 
 /* ---------------- Measure surface (image + line drag / freehand trace) ---------------- */
 
-function MeasureSurface({ img, mode, lines = [], onLine, onTrace, contourNorm, lineColors = ["#3E6B62", "#C4552D", "#8A5A83"] }) {
+function MeasureSurface({ img, mode, lines = [], onLine, onTrace, contourNorm, overlay, lineColors = ["#3E6B62", "#C4552D", "#8A5A83"] }) {
   const boxRef = useRef(null);
   const [drag, setDrag] = useState(null);
   const [trace, setTrace] = useState([]);
@@ -622,6 +825,17 @@ function MeasureSurface({ img, mode, lines = [], onLine, onTrace, contourNorm, l
         ))}
         {trace.length > 1 && <polyline points={trace.map((p) => `${p.x},${p.y}`).join(" ")} fill="none" stroke="#C4552D" strokeWidth={3} />}
       </svg>
+      {/* ink-to-shape result: faint original stroke under the refined shape (normalised 0-1 coords) */}
+      {overlay && trace.length === 0 && (
+        <svg style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }} viewBox="0 0 1 1" preserveAspectRatio="none">
+          {overlay.raw && (
+            <polygon points={overlay.raw.map((p) => `${p.x},${p.y}`).join(" ")} fill="none"
+              stroke="#C4552D" strokeWidth={2} strokeDasharray="4 4" opacity={0.7} vectorEffect="non-scaling-stroke" />
+          )}
+          <polygon points={overlay.shape.map((p) => `${p.x},${p.y}`).join(" ")} fill="rgba(62,107,98,0.28)"
+            stroke="#3E6B62" strokeWidth={3} strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+        </svg>
+      )}
     </div>
   );
 }
@@ -634,7 +848,9 @@ function ScanModal({ onClose, onSave }) {
   const [contourNorm, setContourNorm] = useState(null); // normalized detected contour (live mode)
   const [refLen, setRefLen] = useState(8.56);
   const [scale, setScale] = useState(null); // cm per displayed px
-  const [shapeCm, setShapeCm] = useState(null); // centred poly pts in cm
+  const [ink, setInk] = useState(null); // { stroke (px), box: {w,h}, rec: recognizeShape result }
+  const [choice, setChoice] = useState(null); // selected kind: circle | oval | rect | smooth | raw
+  const [inkToShape, setInkToShape] = useState(true); // like OneNote's "Ink to Shape" toggle
   const [hVal, setHVal] = useState(15);
   const [hLines, setHLines] = useState([]);
   const [hPhoto, setHPhoto] = useState(null);
@@ -701,25 +917,36 @@ function ScanModal({ onClose, onSave }) {
     e.target.value = "";
   };
 
-  // reference line drawn -> compute scale; if live contour exists convert to cm now
+  // Run ink-to-shape on an outline (screen px) and preselect the best guess
+  const refine = (stroke, box) => {
+    const rec = recognizeShape(stroke);
+    setInk({ stroke, box, rec });
+    setChoice(inkToShape ? rec.recommended : "raw");
+  };
+
+  // reference line drawn -> compute scale; a live-detected contour goes straight to refinement
   const onRefLine = (line, box) => {
     const px = Math.hypot(line.x2 - line.x1, line.y2 - line.y1);
-    const sc = refLen / px;
-    setScale(sc);
-    if (contourNorm) {
-      const pts = contourNorm.map((p) => ({ x: p.x * box.w * sc, y: p.y * box.h * sc }));
-      setShapeCm(centerPoly(rdp(pts, 0.15)));
-      setStage("height");
-    } else {
-      setStage("trace");
-    }
+    setScale(refLen / px);
+    if (contourNorm) refine(contourNorm.map((p) => ({ x: p.x * box.w, y: p.y * box.h })), box);
+    setStage("trace");
   };
 
   const onTraceDone = (pts, box) => {
     if (!scale) return;
-    const cm = pts.map((p) => ({ x: p.x * scale, y: p.y * scale }));
-    setShapeCm(centerPoly(rdp(cm, 0.15)));
+    refine(pts, box);
   };
+
+  const toggleInkToShape = () => {
+    const next = !inkToShape;
+    setInkToShape(next);
+    if (ink) setChoice(next ? ink.rec.recommended : "raw");
+  };
+
+  const chosen = ink && choice ? ink.rec.options.find((o) => o.kind === choice) : null;
+  const chosenFp = useMemo(() => (chosen && scale ? chosen.toFp(scale) : null), [chosen, scale]);
+  const norm = (pts) => pts.map((p) => ({ x: p.x / ink.box.w, y: p.y / ink.box.h }));
+  const clearInk = () => { setInk(null); setChoice(null); setContourNorm(null); };
 
   const onHeightLine = (line) => {
     const next = [...hLines, line];
@@ -732,22 +959,23 @@ function ScanModal({ onClose, onSave }) {
   };
 
   const save = () => {
-    onSave({ footprint: { type: "poly", pts: shapeCm, basePts: shapeCm, scale: 100 }, h: hVal, photo, heightPhoto: hPhoto });
-    // reset for the next pot, keep scanning
-    setPhoto(null); setContourNorm(null); setScale(null); setShapeCm(null);
+    onSave({ footprint: chosenFp, h: hVal, photo, heightPhoto: hPhoto });
+    // reset for the next pot, keep scanning (the ink-to-shape setting is kept)
+    setPhoto(null); setContourNorm(null); setScale(null); setInk(null); setChoice(null);
     setHVal(15); setHLines([]); setHPhoto(null); setStage("mode");
     setSavedFlash(true); setTimeout(() => setSavedFlash(false), 1500);
   };
 
   const banner = (title, tip) => (
-    <div style={{ background: "var(--ink)", color: "#F6EFE6", borderRadius: 12, padding: "10px 14px", marginBottom: 10 }}>
+    <div style={{ background: "var(--ink)", color: "#F6EFE6", borderRadius: 12, padding: "10px 14px", marginBottom: 10, minHeight: 86, boxSizing: "border-box" }}>
       <div style={{ fontFamily: "var(--display)", fontSize: 16 }}>{title}</div>
       {tip && <div style={{ fontSize: 12.5, opacity: 0.85 }}>{tip}</div>}
     </div>
   );
 
   return (
-    <div style={{ position: "fixed", inset: 0, background: "rgba(30,22,16,0.55)", zIndex: 50, display: "flex", alignItems: "center", justifyContent: "center", padding: 14, backdropFilter: "blur(3px)" }}>
+    // anchored to the top (not centred) so the photo stays put while content below it changes
+    <div style={{ position: "fixed", inset: 0, background: "rgba(30,22,16,0.55)", zIndex: 50, display: "flex", alignItems: "flex-start", justifyContent: "center", padding: "3vh 14px 14px", backdropFilter: "blur(3px)" }}>
       <div style={{ background: "var(--bisque)", borderRadius: 22, width: "min(560px, 100%)", maxHeight: "94vh", overflowY: "auto", padding: 22, border: "1.5px solid var(--line)", boxShadow: "0 30px 60px rgba(43,34,28,0.35)" }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 12 }}>
           <h2 style={{ fontFamily: "var(--display)", fontSize: 26, margin: 0 }}>
@@ -810,27 +1038,57 @@ function ScanModal({ onClose, onSave }) {
 
         {stage === "trace" && photo && (
           <>
-            {banner(shapeCm ? "Outline captured" : "Trace the pot", shapeCm ? "Happy with the shape? Continue to height, or redraw." : "Draw around the pot's widest outline in one stroke — take your time, corners and waists included.")}
-            {!shapeCm ? (
-              <MeasureSurface img={photo} mode="trace" onTrace={onTraceDone} />
-            ) : (
-              <div style={{ display: "flex", justifyContent: "center", padding: 8, background: "#fff", borderRadius: 14, border: "1.5px solid var(--line)" }}>
-                <ShapePreview pts={shapeCm} />
+            {!ink
+              ? banner("Trace the pot", "Draw around the widest outline in one stroke. Wobbles get tidied up.")
+              : banner(
+                  choice === ink.rec.recommended && choice !== "raw" && choice !== "smooth"
+                    ? `✨ Recognised: ${chosen.label(scale)}`
+                    : chosen.label(scale),
+                  "Wrong shape? Tap another option. To redraw, just draw on the photo again.")}
+
+            <MeasureSurface img={photo} mode="trace" onTrace={onTraceDone}
+              overlay={ink && chosen ? { raw: choice === "raw" ? null : norm(ink.stroke), shape: norm(chosen.outline) } : null} />
+
+            {/* Ink-to-shape toggle */}
+            <button onClick={toggleInkToShape} style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 10, background: "none", border: "none", padding: 0, cursor: "pointer", fontFamily: "inherit", color: "var(--ink)" }}>
+              <span style={{ width: 40, height: 22, borderRadius: 11, position: "relative", flexShrink: 0, background: inkToShape ? "var(--glaze)" : "#D8C9B2", transition: "background 0.15s" }}>
+                <span style={{ position: "absolute", top: 3, left: inkToShape ? 21 : 3, width: 16, height: 16, borderRadius: "50%", background: "#fff", transition: "left 0.15s", boxShadow: "0 1px 3px rgba(0,0,0,0.3)" }} />
+              </span>
+              <span style={{ fontSize: 14, fontWeight: 700 }}>✨ Ink to shape</span>
+              <span style={{ fontSize: 12, color: "var(--muted)" }}>{inkToShape ? "snaps drawings to clean shapes" : "keeps drawings as drawn"}</span>
+            </button>
+
+            {/* Shape options */}
+            {ink && (
+              <div style={{ display: "flex", gap: 6, marginTop: 10, flexWrap: "wrap" }}>
+                {ink.rec.options.map((o) => {
+                  const on = o.kind === choice;
+                  const rec = inkToShape && o.kind === ink.rec.recommended;
+                  const name = { circle: "Circle", oval: "Oval", rect: "Rectangle", smooth: "Smoothed", raw: "As drawn" }[o.kind];
+                  return (
+                    <button key={o.kind} onClick={() => setChoice(o.kind)} style={{
+                      padding: "7px 12px", borderRadius: 20, cursor: "pointer", fontFamily: "inherit", fontSize: 13.5, fontWeight: 700,
+                      border: `1.5px solid ${on ? "var(--glaze)" : "var(--line)"}`,
+                      background: on ? "var(--glaze)" : "#fff", color: on ? "#fff" : "var(--ink)",
+                    }}>{rec ? "✨ " : ""}{name}</button>
+                  );
+                })}
               </div>
             )}
-            <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
-              {shapeCm && <button style={btnPrimary} onClick={() => setStage("height")}>Use this shape →</button>}
-              <button style={btnGhost} onClick={() => setShapeCm(null)}>redraw</button>
-              <button style={btnGhost} onClick={() => { setPhoto(null); setShapeCm(null); setScale(null); setStage("mode"); }}>retake</button>
+
+            <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
+              {ink && <button style={btnPrimary} onClick={() => setStage("height")}>Use this shape →</button>}
+              {ink && <button style={btnGhost} onClick={clearInk}>clear</button>}
+              <button style={btnGhost} onClick={() => { setPhoto(null); clearInk(); setScale(null); setStage("mode"); }}>retake</button>
             </div>
           </>
         )}
 
-        {stage === "height" && shapeCm && (
+        {stage === "height" && chosenFp && (
           <>
             {banner("Set the height", "A top-down scan can't see height — add it by photo or type it in.")}
             <div style={{ display: "flex", justifyContent: "center", padding: 8, background: "#fff", borderRadius: 14, border: "1.5px solid var(--line)", marginBottom: 12 }}>
-              <ShapePreview pts={shapeCm} />
+              <ShapePreview fp={chosenFp} />
             </div>
             <div style={{ display: "flex", gap: 14, alignItems: "flex-end", flexWrap: "wrap" }}>
               <Num label="Height" value={hVal} onChange={setHVal} step={0.1} min={0.1} />
@@ -838,7 +1096,7 @@ function ScanModal({ onClose, onSave }) {
               <button style={btnPrimary} onClick={save}>Save & scan next →</button>
             </div>
             <p style={{ fontSize: 12, color: "var(--muted)", margin: "10px 0 0" }}>
-              Footprint: {describeFp({ type: "poly", pts: shapeCm })}. Everything stays editable in the pot's info panel.
+              Footprint: {describeFp(chosenFp)}. Everything stays editable in the pot's info panel.
             </p>
           </>
         )}
@@ -866,15 +1124,17 @@ function ScanModal({ onClose, onSave }) {
   );
 }
 
-function ShapePreview({ pts }) {
-  const fp = { type: "poly", pts };
+function ShapePreview({ fp }) {
   const m = fpMaxDim(fp) || 1;
-  const s = 150 / m;
+  const s = 140 / m;
+  const style = { fill: "var(--glaze)", opacity: 0.7, stroke: "var(--ink)", strokeWidth: 1.5 };
   return (
     <svg width={170} height={170} viewBox="-85 -85 170 170">
-      <path d={fpPath(fp, s)} fill="var(--glaze)" opacity={0.7} stroke="var(--ink)" strokeWidth={1.5} />
-      <text y={78} textAnchor="middle" fontSize={11} fill="var(--muted)" style={{ fontFamily: "var(--body)" }}>
-        {fpMaxDim(fp).toFixed(1)} cm across · {fpArea(fp).toFixed(0)} cm²
+      {fp.type === "circle" && <circle r={(fp.dia / 2) * s} {...style} />}
+      {fp.type === "rect" && <rect x={(-fp.w / 2) * s} y={(-fp.d / 2) * s} width={fp.w * s} height={fp.d * s} rx={2} {...style} />}
+      {fp.type === "poly" && <path d={fpPath(fp, s)} {...style} />}
+      <text y={80} textAnchor="middle" fontSize={11} fill="var(--muted)" style={{ fontFamily: "var(--body)" }}>
+        {fpArea(fp).toFixed(0)} cm² footprint
       </text>
     </svg>
   );
