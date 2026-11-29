@@ -720,56 +720,184 @@ function FootprintThumb({ fp, color, size = 46 }) {
   );
 }
 
-/* ---------------- Contour detection (live scan) ---------------- */
-
-function detectContour(data, w, h, tol) {
-  let r = 0, g = 0, b = 0, c = 0;
-  const addPx = (x, y) => { const i = 4 * (y * w + x); r += data[i]; g += data[i + 1]; b += data[i + 2]; c++; };
-  for (let x = 0; x < w; x++) { addPx(x, 0); addPx(x, h - 1); }
-  for (let y = 0; y < h; y++) { addPx(0, y); addPx(w - 1, y); }
-  r /= c; g /= c; b /= c;
-  const mask = new Uint8Array(w * h);
-  for (let i = 0; i < w * h; i++) {
-    const j = 4 * i;
-    if (Math.hypot(data[j] - r, data[j + 1] - g, data[j + 2] - b) > tol) mask[i] = 1;
+/* ---------------- Live object segmentation ----------------
+   1. Background model: a smooth lighting gradient (plane) is fitted to the
+      frame's border pixels for each channel, so a table that is brighter at
+      one end is still "background" everywhere.
+   2. Each pixel's difference from the modelled background weights colour
+      (chroma) above brightness, and darkening (shadows) below brightening.
+   3. The threshold is chosen per frame with Otsu's method, scaled by the
+      sensitivity slider, with a floor so an empty table finds nothing.
+   4. The mask is opened (removes specks and thin bridges), holes are filled,
+      and the component that is large, central and clear of the frame edge wins.
+   Returns { contour (normalised 0-1 points), mask, w, h } or { contour: null, ... } */
+function segmentFrame(data, w, h, sensitivity = 50) {
+  const N = w * h;
+  const Y = new Float32Array(N), Cr = new Float32Array(N), Cb = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    const r = data[4 * i], g = data[4 * i + 1], b = data[4 * i + 2];
+    const y = 0.299 * r + 0.587 * g + 0.114 * b;
+    Y[i] = y; Cr[i] = r - y; Cb[i] = b - y;
   }
-  const lab = new Int32Array(w * h);
-  const stack = new Int32Array(w * h);
-  let bestId = 0, bestSize = 0, id = 0;
-  for (let i = 0; i < w * h; i++) {
+
+  // border ring samples (3 px wide)
+  const ring = [];
+  const bw = 3;
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++)
+      if (x < bw || y < bw || x >= w - bw || y >= h - bw) ring.push(y * w + x);
+
+  // lighting model per channel: v = a + b*u + c*v + d*r2  (gradient + lens vignetting),
+  // fitted by least squares over normalised coordinates
+  const basis = (i) => {
+    const u = (i % w) / w, v = Math.floor(i / w) / h;
+    return [1, u, v, ((u - 0.5) ** 2 + (v - 0.5) ** 2) * 2];
+  };
+  const fitPlane = (vals, idx) => {
+    const M = [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0]];
+    for (const i of idx) {
+      const b = basis(i), z = vals[i];
+      for (let r = 0; r < 4; r++) { for (let c = 0; c < 4; c++) M[r][c] += b[r] * b[c]; M[r][4] += b[r] * z; }
+    }
+    for (let c = 0; c < 4; c++) {
+      let piv = c;
+      for (let r = c + 1; r < 4; r++) if (Math.abs(M[r][c]) > Math.abs(M[piv][c])) piv = r;
+      [M[c], M[piv]] = [M[piv], M[c]];
+      if (Math.abs(M[c][c]) < 1e-9) return [M[0][4] / Math.max(1, idx.length), 0, 0, 0];
+      for (let r = 0; r < 4; r++) {
+        if (r === c) continue;
+        const f = M[r][c] / M[c][c];
+        for (let k = c; k < 5; k++) M[r][k] -= f * M[c][k];
+      }
+    }
+    return [0, 1, 2, 3].map((r) => M[r][4] / M[r][r]);
+  };
+  const planeAt = (p, i) => { const b = basis(i); return p[0] + p[1] * b[1] + p[2] * b[2] + p[3] * b[3]; };
+
+  const diff = (i, pY, pR, pB) => {
+    const dY = Y[i] - planeAt(pY, i);
+    const dC = Math.hypot(Cr[i] - planeAt(pR, i), Cb[i] - planeAt(pB, i));
+    // shadows only darken: count darkening at half weight
+    return 1.4 * dC + (dY > 0 ? 0.7 * dY : 0.35 * -dY);
+  };
+
+  // robust fit: fit on the whole ring, drop the worst quarter (objects touching the edge), refit
+  let pY = fitPlane(Y, ring), pR = fitPlane(Cr, ring), pB = fitPlane(Cb, ring);
+  const ranked = ring.map((i) => [i, diff(i, pY, pR, pB)]).sort((a, b) => a[1] - b[1]);
+  const keep = ranked.slice(0, Math.floor(ranked.length * 0.75)).map((r) => r[0]);
+  pY = fitPlane(Y, keep); pR = fitPlane(Cr, keep); pB = fitPlane(Cb, keep);
+
+  const D = new Float32Array(N);
+  const hist = new Float64Array(256);
+  for (let i = 0; i < N; i++) {
+    const d = diff(i, pY, pR, pB);
+    D[i] = d;
+    hist[Math.min(255, Math.max(0, Math.round(d)))]++;
+  }
+
+  // Otsu threshold on the difference histogram
+  let sum = 0;
+  for (let t = 0; t < 256; t++) sum += t * hist[t];
+  let sumB = 0, wB = 0, best = 0, otsu = 0;
+  for (let t = 0; t < 256; t++) {
+    wB += hist[t]; if (!wB) continue;
+    const wF = N - wB; if (!wF) break;
+    sumB += t * hist[t];
+    const mB = sumB / wB, mF = (sum - sumB) / wF;
+    const between = wB * wF * (mB - mF) ** 2;
+    if (between > best) { best = between; otsu = t; }
+  }
+  // background noise level: spread of the border ring's differences
+  const ringD = keep.map((i) => D[i]).sort((a, b) => a - b);
+  const noise = ringD[Math.floor(ringD.length * 0.95)] || 0;
+  // sensitivity 0..100: higher = picks up fainter objects
+  const k = Math.pow(2, (50 - sensitivity) / 30);
+  const thr = Math.max(otsu * k, noise * 2.5, 16);
+
+  let mask = new Uint8Array(N);
+  for (let i = 0; i < N; i++) mask[i] = D[i] > thr ? 1 : 0;
+
+  // morphological open (3x3): erode then dilate
+  const morph = (src, erode) => {
+    const out = new Uint8Array(N);
+    for (let y = 0; y < h; y++)
+      for (let x = 0; x < w; x++) {
+        let v = erode ? 1 : 0;
+        for (let dy = -1; dy <= 1 && (erode ? v : !v); dy++)
+          for (let dx = -1; dx <= 1; dx++) {
+            const xx = x + dx, yy = y + dy;
+            const s = xx < 0 || yy < 0 || xx >= w || yy >= h ? 0 : src[yy * w + xx];
+            if (erode && !s) { v = 0; break; }
+            if (!erode && s) { v = 1; break; }
+          }
+        out[y * w + x] = v;
+      }
+    return out;
+  };
+  mask = morph(morph(mask, true), false);
+
+  // fill holes: background reachable from the border stays background
+  const outside = new Uint8Array(N);
+  const stack = new Int32Array(N);
+  let sp = 0;
+  for (const i of ring) if (!mask[i] && !outside[i]) { outside[i] = 1; stack[sp++] = i; }
+  while (sp) {
+    const cur = stack[--sp], x = cur % w;
+    const nb = [x > 0 ? cur - 1 : -1, x < w - 1 ? cur + 1 : -1, cur - w, cur + w];
+    for (const n of nb) if (n >= 0 && n < N && !mask[n] && !outside[n]) { outside[n] = 1; stack[sp++] = n; }
+  }
+  for (let i = 0; i < N; i++) if (!outside[i]) mask[i] = 1;
+
+  // connected components; score = size, penalised for touching the edge and for distance from centre
+  const lab = new Int32Array(N);
+  let id = 0, bestId = 0, bestScore = 0;
+  for (let i = 0; i < N; i++) {
     if (!mask[i] || lab[i]) continue;
-    id++; let sp = 0; stack[sp++] = i; lab[i] = id; let size = 0;
+    id++; sp = 0; stack[sp++] = i; lab[i] = id;
+    let size = 0, edge = 0, sx = 0, sy = 0, sumD = 0;
     while (sp) {
-      const cur = stack[--sp]; size++;
-      const x = cur % w;
+      const cur = stack[--sp], x = cur % w, y = (cur - x) / w;
+      size++; sx += x; sy += y; sumD += D[cur];
+      if (x === 0 || y === 0 || x === w - 1 || y === h - 1) edge++;
       if (x > 0 && mask[cur - 1] && !lab[cur - 1]) { lab[cur - 1] = id; stack[sp++] = cur - 1; }
       if (x < w - 1 && mask[cur + 1] && !lab[cur + 1]) { lab[cur + 1] = id; stack[sp++] = cur + 1; }
-      if (cur >= w && mask[cur - w] && !lab[cur - w]) { lab[cur - w] = id; stack[sp++] = cur - w; }
-      if (cur < w * (h - 1) && mask[cur + w] && !lab[cur + w]) { lab[cur + w] = id; stack[sp++] = cur + w; }
+      if (y > 0 && mask[cur - w] && !lab[cur - w]) { lab[cur - w] = id; stack[sp++] = cur - w; }
+      if (y < h - 1 && mask[cur + w] && !lab[cur + w]) { lab[cur + w] = id; stack[sp++] = cur + w; }
     }
-    if (size > bestSize) { bestSize = size; bestId = id; }
+    if (size < N * 0.01 || size > N * 0.8) continue;
+    if (sumD / size < Math.max(28, noise * 3.5)) continue; // too faint to be a real object
+    const off = Math.hypot(sx / size / w - 0.5, sy / size / h - 0.5) / 0.71; // 0 centre .. 1 corner
+    const score = size * (edge > 0 ? 0.15 : 1) * (1 - 0.5 * off);
+    if (score > bestScore) { bestScore = score; bestId = id; }
   }
-  if (bestSize < w * h * 0.02) return null;
-  const comp = new Uint8Array(w * h);
-  for (let i = 0; i < w * h; i++) comp[i] = lab[i] === bestId ? 1 : 0;
+
+  const finalMask = new Uint8Array(N);
+  if (!bestId) return { contour: null, mask: finalMask, w, h };
+  for (let i = 0; i < N; i++) finalMask[i] = lab[i] === bestId ? 1 : 0;
+
+  // trace the outer boundary (Moore neighbour tracing)
   let sx = -1, sy = -1;
-  outer: for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (comp[y * w + x]) { sx = x; sy = y; break outer; }
+  outer: for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (finalMask[y * w + x]) { sx = x; sy = y; break outer; }
   const dirs = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]];
   const pts = [];
-  let cx = sx, cy = sy, dir = 6;
-  for (let step = 0; step < w * h; step++) {
-    pts.push({ x: cx, y: cy });
-    let found = false;
+  // the raster scan reached the start pixel moving east, so begin facing east (clockwise sweep)
+  let cx = sx, cy = sy, dir = 0, firstDir = -1;
+  for (let step = 0; step < 4 * N; step++) {
+    let nd = -1;
     for (let i = 0; i < 8; i++) {
       const d = (dir + 5 + i) % 8;
       const nx = cx + dirs[d][0], ny = cy + dirs[d][1];
-      if (nx >= 0 && ny >= 0 && nx < w && ny < h && comp[ny * w + nx]) { cx = nx; cy = ny; dir = d; found = true; break; }
+      if (nx >= 0 && ny >= 0 && nx < w && ny < h && finalMask[ny * w + nx]) { nd = d; break; }
     }
-    if (!found) break;
-    if (cx === sx && cy === sy && pts.length > 3) break;
+    if (nd < 0) break; // isolated pixel
+    // Jacob's criterion: stop only when back at the start about to repeat the first move
+    if (cx === sx && cy === sy && firstDir >= 0 && nd === firstDir) break;
+    if (firstDir < 0) firstDir = nd;
+    pts.push({ x: cx + 0.5, y: cy + 0.5 });
+    cx += dirs[nd][0]; cy += dirs[nd][1]; dir = nd;
   }
-  if (pts.length < 8) return null;
-  return rdp(pts, 1.2).map((p) => ({ x: p.x / w, y: p.y / h }));
+  if (pts.length < 8) return { contour: null, mask: finalMask, w, h };
+  return { contour: rdp(pts, 0.8).map((p) => ({ x: p.x / w, y: p.y / h })), mask: finalMask, w, h };
 }
 
 /* ---------------- Measure surface (image + line drag / freehand trace) ---------------- */
@@ -854,15 +982,22 @@ function ScanModal({ onClose, onSave }) {
   const [hVal, setHVal] = useState(15);
   const [hLines, setHLines] = useState([]);
   const [hPhoto, setHPhoto] = useState(null);
-  const [tol, setTol] = useState(45);
+  const [sens, setSens] = useState(55); // higher = picks up fainter objects
+  const [maskView, setMaskView] = useState(false); // show what the detector "sees"
   const [camError, setCamError] = useState(null);
   const [savedFlash, setSavedFlash] = useState(false);
   const fileRef = useRef(null);
   const hFileRef = useRef(null);
   const videoRef = useRef(null);
   const workRef = useRef(null);
+  const maskRef = useRef(null);
   const streamRef = useRef(null);
   const liveContour = useRef(null);
+  // refs so moving the slider or toggling the mask view doesn't restart the camera
+  const sensRef = useRef(sens);
+  const maskViewRef = useRef(maskView);
+  useEffect(() => { sensRef.current = sens; }, [sens]);
+  useEffect(() => { maskViewRef.current = maskView; }, [maskView]);
 
   // live camera lifecycle
   useEffect(() => {
@@ -876,14 +1011,27 @@ function ScanModal({ onClose, onSave }) {
         interval = setInterval(() => {
           const v = videoRef.current, wc = workRef.current;
           if (!v || !wc || !v.videoWidth) return;
-          const sc = 160 / Math.max(v.videoWidth, v.videoHeight);
+          const sc = 240 / Math.max(v.videoWidth, v.videoHeight);
           const w = Math.max(2, Math.round(v.videoWidth * sc)), h = Math.max(2, Math.round(v.videoHeight * sc));
           wc.width = w; wc.height = h;
           const ctx = wc.getContext("2d", { willReadFrequently: true });
           ctx.drawImage(v, 0, 0, w, h);
-          const contour = detectContour(ctx.getImageData(0, 0, w, h).data, w, h, tol);
-          liveContour.current = contour;
-          setContourNorm(contour);
+          const res = segmentFrame(ctx.getImageData(0, 0, w, h).data, w, h, sensRef.current);
+          liveContour.current = res.contour;
+          setContourNorm(res.contour);
+          // mask view: tint every pixel the detector counts as "object"
+          const mc = maskRef.current;
+          if (mc) {
+            mc.width = w; mc.height = h;
+            const mctx = mc.getContext("2d");
+            if (maskViewRef.current) {
+              const img = mctx.createImageData(w, h);
+              for (let i = 0; i < w * h; i++) {
+                if (res.mask[i]) { img.data[4 * i] = 62; img.data[4 * i + 1] = 220; img.data[4 * i + 2] = 180; img.data[4 * i + 3] = 150; }
+              }
+              mctx.putImageData(img, 0, 0);
+            } else mctx.clearRect(0, 0, w, h);
+          }
         }, 350);
       } catch (err) {
         setCamError("Live camera isn't available here (permission or environment). Use trace mode instead — it opens your camera through the photo picker.");
@@ -891,7 +1039,7 @@ function ScanModal({ onClose, onSave }) {
       }
     })();
     return () => { clearInterval(interval); streamRef.current?.getTracks().forEach((t) => t.stop()); };
-  }, [stage, tol]);
+  }, [stage]);
 
   const captureLive = () => {
     const v = videoRef.current;
@@ -1008,19 +1156,32 @@ function ScanModal({ onClose, onSave }) {
 
         {stage === "live" && (
           <>
-            {banner("Live outline detection", "Hold the phone level, top-down. Adjust sensitivity until the teal outline matches the pot, then capture.")}
+            {banner("Live outline detection", contourNorm
+              ? "Capture when the outline hugs the pot. Plain background, even light and a level phone work best."
+              : "Hold the phone level above the pot, on a plain surface. Looking for it…")}
             <div style={{ position: "relative", borderRadius: 14, overflow: "hidden", border: "1.5px solid var(--line)" }}>
               <video ref={videoRef} playsInline muted style={{ width: "100%", display: "block" }} />
+              <canvas ref={maskRef} style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }} />
               <svg style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }} viewBox="0 0 100 100" preserveAspectRatio="none">
-                {contourNorm && <polygon points={contourNorm.map((p) => `${p.x * 100},${p.y * 100}`).join(" ")} fill="rgba(62,107,98,0.25)" stroke="#3E6B62" strokeWidth={0.8} vectorEffect="non-scaling-stroke" />}
+                {contourNorm && <polygon points={contourNorm.map((p) => `${p.x * 100},${p.y * 100}`).join(" ")} fill="rgba(62,107,98,0.25)" stroke="#3E6B62" strokeWidth={3} vectorEffect="non-scaling-stroke" />}
               </svg>
             </div>
-            <div style={{ display: "flex", gap: 12, alignItems: "center", marginTop: 10, flexWrap: "wrap" }}>
-              <label style={{ ...labelStyle, flex: 1, minWidth: 160 }}>
-                Sensitivity
-                <input type="range" min={20} max={90} value={tol} onChange={(e) => setTol(+e.target.value)} />
+            <div style={{ marginTop: 10 }}>
+              <label style={{ ...labelStyle }}>
+                <span style={{ display: "flex", justifyContent: "space-between" }}>
+                  <span>Sensitivity</span>
+                  <span style={{ textTransform: "none", letterSpacing: 0 }}>fewer ← → more</span>
+                </span>
+                <input type="range" min={25} max={90} value={sens} onChange={(e) => setSens(+e.target.value)} />
               </label>
+              <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4, lineHeight: 1.5 }}>
+                Shadow included in the outline? Slide left. Part of the pot missing? Slide right.
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 10, flexWrap: "wrap" }}>
               <button style={{ ...btnPrimary, opacity: contourNorm ? 1 : 0.5 }} disabled={!contourNorm} onClick={captureLive}>📸 Capture outline</button>
+              <button style={{ ...btnGhost, ...(maskView ? { background: "var(--glaze)", color: "#fff", borderColor: "var(--glaze)" } : {}) }}
+                onClick={() => setMaskView(!maskView)}>👁 mask view</button>
               <button style={btnGhost} onClick={() => setStage("mode")}>back</button>
             </div>
           </>
@@ -1421,7 +1582,9 @@ export default function KilnLoadingPlanner() {
 
   return (
     <div style={{ minHeight: "100vh", background: "var(--bisque)", color: "var(--ink)", fontFamily: "var(--body)" }}>
-      <style>{`
+      {/* injected as raw HTML: plain text children get their quotes escaped on the
+          server, which no longer matches the browser render (hydration error) */}
+      <style dangerouslySetInnerHTML={{ __html: `
         @import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,700;9..144,900&family=Albert+Sans:wght@400;600;700&display=swap');
         :root {
           --clay: #B54A24; --ember: #E07A3F; --bisque: #F6EFE6; --ink: #2B221C;
@@ -1430,7 +1593,7 @@ export default function KilnLoadingPlanner() {
         }
         * { box-sizing: border-box; }
         button:active { transform: translateY(1px); }
-      `}</style>
+      ` }} />
 
       <header style={{ padding: "26px 18px 14px", maxWidth: 760, margin: "0 auto" }}>
         <div style={{ display: "flex", alignItems: "baseline", gap: 10 }}>
