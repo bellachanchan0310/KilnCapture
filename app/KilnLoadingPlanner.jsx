@@ -289,19 +289,19 @@ function recognizeShape(stroke) {
   const options = [
     {
       kind: "circle",
-      label: (sc) => `Circle ⌀ ${(2 * r * sc).toFixed(1)} cm`,
+      label: (sc) => (sc ? `Circle ⌀ ${(2 * r * sc).toFixed(1)} cm` : "Circle"),
       outline: ellipsePoints(mx, my, r, r, 0),
       toFp: (sc) => ({ type: "circle", dia: +(2 * r * sc).toFixed(2) }),
     },
     {
       kind: "oval",
-      label: (sc) => `Oval ${(2 * big * sc).toFixed(1)} × ${(2 * small * sc).toFixed(1)} cm`,
+      label: (sc) => (sc ? `Oval ${(2 * big * sc).toFixed(1)} × ${(2 * small * sc).toFixed(1)} cm` : "Oval"),
       outline: ellipsePoints(mx, my, ea, eb, theta),
       toFp: (sc) => toCmPoly(ellipsePoints(0, 0, big, small, 0), sc),
     },
     {
       kind: "rect",
-      label: (sc) => (isSquare
+      label: (sc) => (!sc ? (isSquare ? "Square" : "Rectangle") : isSquare
         ? `Square ${(sq * sc).toFixed(1)} cm`
         : `Rectangle ${(rect.w * sc).toFixed(1)} × ${(rect.h * sc).toFixed(1)} cm`),
       outline: rectPoints(rectFinal),
@@ -900,9 +900,140 @@ function segmentFrame(data, w, h, sensitivity = 50) {
   return { contour: rdp(pts, 0.8).map((p) => ({ x: p.x / w, y: p.y / h })), mask: finalMask, w, h };
 }
 
+/* ---------------- AI outlining (on-device) ----------------
+   Google MediaPipe's interactive segmenter with the MagicTouch model:
+   given a photo and a tap or scribble on the object, it returns a mask of
+   that object. Runs entirely on the phone (WebAssembly); no uploads, no
+   per-use cost. Loaded on demand; if it can't load, the colour outline and
+   hand tracing keep working. */
+
+// where the model and WebAssembly files are served from (set by the host page)
+const aiBase = () => (typeof window !== "undefined" && window.KILN_AI_BASE) || "/ai/";
+const AI_MAX_SIDE = 768; // the model works at 768 px; larger photos only cost time
+
+let segmenterPromise = null;
+function getSegmenter() {
+  if (!segmenterPromise) {
+    segmenterPromise = (async () => {
+      const { InteractiveSegmenter } = await import("@mediapipe/tasks-vision");
+      const base = aiBase();
+      // the model file, or a base64 text copy for hosts that only serve text types
+      const name = (typeof window !== "undefined" && window.KILN_AI_MODEL) || "magic_touch.tflite";
+      const res = await fetch(base + name);
+      if (!res.ok) throw new Error("model " + res.status);
+      let model;
+      if (name.endsWith(".txt")) {
+        const bin = atob((await res.text()).trim());
+        model = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) model[i] = bin.charCodeAt(i);
+      } else model = new Uint8Array(await res.arrayBuffer());
+      return InteractiveSegmenter.createFromOptions(
+        { wasmLoaderPath: base + "vision_wasm_internal.js", wasmBinaryPath: base + "vision_wasm_internal.wasm" },
+        { baseOptions: { modelAssetBuffer: model, delegate: "CPU" }, outputConfidenceMasks: true, outputCategoryMask: false });
+    })();
+    segmenterPromise.catch(() => { segmenterPromise = null; }); // allow a retry later
+  }
+  return segmenterPromise;
+}
+
+// Largest region of the mask that contains (or is nearest to) the seed, holes filled, traced.
+function maskToContour(mask, w, h, seed) {
+  const N = w * h;
+  // flood-fill components, remember each one's size and whether it covers the seed
+  const lab = new Int32Array(N), stack = new Int32Array(N);
+  let id = 0, best = 0, bestScore = -1;
+  const sx = Math.min(w - 1, Math.max(0, Math.round(seed.x * w)));
+  const sy = Math.min(h - 1, Math.max(0, Math.round(seed.y * h)));
+  for (let i = 0; i < N; i++) {
+    if (!mask[i] || lab[i]) continue;
+    id++; let sp = 0; stack[sp++] = i; lab[i] = id;
+    let size = 0, near = Infinity;
+    while (sp) {
+      const cur = stack[--sp], x = cur % w, y = (cur - x) / w;
+      size++;
+      const d = (x - sx) ** 2 + (y - sy) ** 2; if (d < near) near = d;
+      if (x > 0 && mask[cur - 1] && !lab[cur - 1]) { lab[cur - 1] = id; stack[sp++] = cur - 1; }
+      if (x < w - 1 && mask[cur + 1] && !lab[cur + 1]) { lab[cur + 1] = id; stack[sp++] = cur + 1; }
+      if (y > 0 && mask[cur - w] && !lab[cur - w]) { lab[cur - w] = id; stack[sp++] = cur - w; }
+      if (y < h - 1 && mask[cur + w] && !lab[cur + w]) { lab[cur + w] = id; stack[sp++] = cur + w; }
+    }
+    const score = size / (1 + Math.sqrt(near)); // big, and at or near the tap
+    if (score > bestScore) { bestScore = score; best = id; }
+  }
+  if (!best) return null;
+  const comp = new Uint8Array(N);
+  let area = 0;
+  for (let i = 0; i < N; i++) if (lab[i] === best) { comp[i] = 1; area++; }
+  if (area < N * 0.005) return null;
+  // fill holes (glaze highlights, a bowl's inner well read as separate)
+  const outside = new Uint8Array(N); let sp = 0;
+  const push = (i) => { if (!comp[i] && !outside[i]) { outside[i] = 1; stack[sp++] = i; } };
+  for (let x = 0; x < w; x++) { push(x); push((h - 1) * w + x); }
+  for (let y = 0; y < h; y++) { push(y * w); push(y * w + w - 1); }
+  while (sp) {
+    const cur = stack[--sp], x = cur % w;
+    if (x > 0) push(cur - 1); if (x < w - 1) push(cur + 1);
+    if (cur >= w) push(cur - w); if (cur < N - w) push(cur + w);
+  }
+  for (let i = 0; i < N; i++) if (!outside[i]) comp[i] = 1;
+  // Moore boundary trace (Jacob's stopping rule), as in the live detector
+  let tx = -1, ty = -1;
+  outer: for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (comp[y * w + x]) { tx = x; ty = y; break outer; }
+  const dirs = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]];
+  const pts = [];
+  let cx = tx, cy = ty, dir = 0, firstDir = -1;
+  for (let step = 0; step < 4 * N; step++) {
+    let nd = -1;
+    for (let i = 0; i < 8; i++) {
+      const d = (dir + 5 + i) % 8, nx = cx + dirs[d][0], ny = cy + dirs[d][1];
+      if (nx >= 0 && ny >= 0 && nx < w && ny < h && comp[ny * w + nx]) { nd = d; break; }
+    }
+    if (nd < 0) break;
+    if (cx === tx && cy === ty && firstDir >= 0 && nd === firstDir) break;
+    if (firstDir < 0) firstDir = nd;
+    pts.push({ x: cx + 0.5, y: cy + 0.5 });
+    cx += dirs[nd][0]; cy += dirs[nd][1]; dir = nd;
+  }
+  if (pts.length < 8) return null;
+  return { pts: rdp(pts, 0.8), area };
+}
+
+/**
+ * Outline the object at `roi` in a photo.
+ * roi: { point: {x, y} } or { scribble: [{x, y}, ...] }, normalised 0-1.
+ * Returns { stroke: [{x, y}] in the photo's own pixels, ms } or throws.
+ */
+async function aiOutline(photoDataUrl, photoW, photoH, roi) {
+  const seg = await getSegmenter();
+  const img = new Image();
+  img.src = photoDataUrl;
+  await img.decode();
+  const s = Math.min(1, AI_MAX_SIDE / Math.max(photoW, photoH));
+  const w = Math.round(photoW * s), h = Math.round(photoH * s);
+  const canvas = document.createElement("canvas");
+  canvas.width = w; canvas.height = h;
+  canvas.getContext("2d").drawImage(img, 0, 0, w, h);
+  const t0 = performance.now();
+  let conf = null, mw = w, mh = h;
+  const region = roi.scribble ? { scribble: roi.scribble } : { keypoint: roi.point };
+  seg.segment(canvas, region, (result) => {
+    const m = result.confidenceMasks && result.confidenceMasks[0];
+    if (m) { conf = m.getAsFloat32Array().slice(); mw = m.width; mh = m.height; }
+  });
+  const ms = Math.round(performance.now() - t0);
+  if (!conf) throw new Error("no mask");
+  const bin = new Uint8Array(mw * mh);
+  for (let i = 0; i < bin.length; i++) bin[i] = conf[i] > 0.5 ? 1 : 0;
+  const seed = roi.point || roi.scribble[Math.floor(roi.scribble.length / 2)];
+  const out = maskToContour(bin, mw, mh, seed);
+  if (!out) throw new Error("no object found");
+  const fx = photoW / mw, fy = photoH / mh;
+  return { stroke: out.pts.map((p) => ({ x: p.x * fx, y: p.y * fy })), ms, areaFrac: out.area / (mw * mh) };
+}
+
 /* ---------------- Measure surface (image + line drag / freehand trace) ---------------- */
 
-function MeasureSurface({ img, mode, lines = [], onLine, onTrace, contourNorm, overlay, lineColors = ["#3E6B62", "#C4552D", "#8A5A83"] }) {
+function MeasureSurface({ img, mode, lines = [], onLine, onTrace, onTap, busy, contourNorm, overlay, lineColors = ["#3E6B62", "#C4552D", "#8A5A83"] }) {
   const boxRef = useRef(null);
   const [drag, setDrag] = useState(null);
   const [trace, setTrace] = useState([]);
@@ -932,13 +1063,17 @@ function MeasureSurface({ img, mode, lines = [], onLine, onTrace, contourNorm, o
     } else if (mode === "trace" && trace.length > 8) {
       onTrace(trace, { w: p.bw, h: p.bh });
       setTrace([]);
-    } else setTrace([]);
+    } else {
+      // a tap rather than a drawing: hand it to the AI outliner
+      if (mode === "trace" && onTap && trace.length > 0 && trace.length <= 3) onTap(trace[0], { w: p.bw, h: p.bh });
+      setTrace([]);
+    }
   };
   const box = boxRef.current?.getBoundingClientRect();
   return (
     <div ref={boxRef} onPointerDown={down} onPointerMove={move} onPointerUp={up}
       style={{ position: "relative", touchAction: "none", cursor: "crosshair", borderRadius: 14, overflow: "hidden", border: "1.5px solid var(--line)" }}>
-      <img src={img} alt="" style={{ width: "100%", display: "block", userSelect: "none", pointerEvents: "none" }} />
+      <img src={img} alt="" style={{ width: "100%", display: "block", userSelect: "none", pointerEvents: "none", opacity: busy ? 0.75 : 1, transition: "opacity 0.2s" }} />
       <svg style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}>
         {contourNorm && box && (
           <polygon points={contourNorm.map((p) => `${p.x * box.width},${p.y * box.height}`).join(" ")}
@@ -970,18 +1105,45 @@ function MeasureSurface({ img, mode, lines = [], onLine, onTrace, contourNorm, o
 
 /* ---------------- Scan modal ---------------- */
 
-function ScanModal({ onClose, onSave }) {
-  const [stage, setStage] = useState("mode"); // mode | live | ref | trace | height | heightPhoto | done-flash
+// Longest side of the tightest box around an outline: what a ruler held
+// across the widest part measures (a circle's diameter, a rectangle's long side).
+const longSide = (pts) => { const r = minAreaRect(pts); return Math.max(r.w, r.h); };
+const fpLongSideCm = (fp) =>
+  fp.type === "circle" ? fp.dia : fp.type === "rect" ? Math.max(fp.w, fp.d) : longSide(fp.pts);
+
+function ScanModal({ onClose, onSave, onDiscard, potCount = 0, lastHeight = null, lastScale, onScale, batchMode, onBatchMode, initialPhoto, sizeLock, onSizeLock }) {
+  // loading | mode | live | traceReady | trace | size | height | heightPhoto
+  // Once a batch has a mode (set by the first saved pot), skip the mode screen entirely.
+  const [stage, setStage] = useState(
+    initialPhoto ? "loading" : batchMode === "live" ? "live" : batchMode === "trace" ? "traceReady" : "mode");
   const [photo, setPhoto] = useState(null);
-  const [contourNorm, setContourNorm] = useState(null); // normalized detected contour (live mode)
-  const [refLen, setRefLen] = useState(8.56);
-  const [scale, setScale] = useState(null); // cm per displayed px
-  const [ink, setInk] = useState(null); // { stroke (px), box: {w,h}, rec: recognizeShape result }
-  const [choice, setChoice] = useState(null); // selected kind: circle | oval | rect | smooth | raw
+  // all outline and scale maths happen in the photo's own pixels, independent of screen size
+  const [photoInfo, setPhotoInfo] = useState(null); // { w, h, src: "live" | "photo" }
+  const [contourNorm, setContourNorm] = useState(null); // live detector output, normalised 0-1
+  const [ink, setInk] = useState(null); // { stroke (photo px), rec: recognizeShape result, source }
+  // AI outlining: null = loading, true = ready, false = unavailable here (colour + drawing still work)
+  const [aiReady, setAiReady] = useState(null);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiNote, setAiNote] = useState(null);
+  const [outlines, setOutlines] = useState({}); // alternative outlines by source: { colour, ai }
+  const aiRun = useRef(0); // drops stale AI results when the user moves on
+  const [choice, setChoice] = useState(null); // circle | oval | rect | smooth | raw
   const [inkToShape, setInkToShape] = useState(true); // like OneNote's "Ink to Shape" toggle
-  const [hVal, setHVal] = useState(15);
+  // sizing: a photo has no absolute scale, so one piece of size information is needed
+  const [sizeMethod, setSizeMethod] = useState(sizeLock || "type"); // type | card | last
+  // card / same-as-last carry over to the next pots; this reopens the full choice for one pot
+  const [showAllSizing, setShowAllSizing] = useState(false);
+  const [saved, setSaved] = useState(false); // this pot has been saved (window stays open)
+  const [typedCm, setTypedCm] = useState("");
+  const [refLen, setRefLen] = useState(8.56); // credit card long edge
+  const [cardScale, setCardScale] = useState(null); // cm per photo px, from the card line
+  // No made-up default height: empty and required for the first pot, then the last pot's
+  // height carried over in a batch, labelled so it isn't saved by accident.
+  const [hVal, setHVal] = useState(lastHeight ?? "");
+  const [hFromLast, setHFromLast] = useState(lastHeight != null);
   const [hLines, setHLines] = useState([]);
   const [hPhoto, setHPhoto] = useState(null);
+  const [hRef, setHRef] = useState("pot"); // first line in the side photo: pot width or card
   const [sens, setSens] = useState(55); // higher = picks up fainter objects
   const [maskView, setMaskView] = useState(false); // show what the detector "sees"
   const [camError, setCamError] = useState(null);
@@ -1041,48 +1203,128 @@ function ScanModal({ onClose, onSave }) {
     return () => { clearInterval(interval); streamRef.current?.getTracks().forEach((t) => t.stop()); };
   }, [stage]);
 
+  // Run ink-to-shape on an outline (photo px) and preselect the best guess
+  const refine = (stroke, source = "drawn") => {
+    const rec = recognizeShape(stroke);
+    setInk({ stroke, rec, source });
+    setOutlines((o) => ({ ...o, [source]: stroke }));
+    setChoice(inkToShape ? rec.recommended : "raw");
+  };
+
+  // start loading the AI as soon as the scan window opens (cached after the first time)
+  useEffect(() => {
+    let alive = true;
+    getSegmenter().then(() => alive && setAiReady(true)).catch(() => alive && setAiReady(false));
+    return () => { alive = false; };
+  }, []);
+
+  /* Outline the pot with AI at a point (normalised 0-1) on a photo.
+     auto: a guess (centre of the photo or of the colour outline); a result that
+     looks like the table rather than a pot is quietly dropped. */
+  const runAi = async (dataUrl, info, point, { auto = false } = {}) => {
+    const run = ++aiRun.current;
+    setAiBusy(true); setAiNote(null);
+    await new Promise((r) => setTimeout(r, 30)); // let "Finding the pot…" paint first
+    try {
+      const r = await aiOutline(dataUrl, info.w, info.h, { point });
+      if (run !== aiRun.current) return;
+      if (auto && (r.areaFrac > 0.6 || r.areaFrac < 0.01)) return; // looks like the table, not a pot
+      refine(r.stroke, "ai");
+    } catch (e) {
+      if (run !== aiRun.current) return;
+      if (!auto) setAiNote(aiReady === false ? "AI outlining isn't available here. Draw around the pot instead." : "Couldn't find a pot there. Tap the middle of the pot, or draw around it.");
+    } finally {
+      if (run === aiRun.current) setAiBusy(false);
+    }
+  };
+
   const captureLive = () => {
     const v = videoRef.current;
     if (!v || !v.videoWidth) return;
+    const W = v.videoWidth, H = v.videoHeight;
     const c = document.createElement("canvas");
-    c.width = v.videoWidth; c.height = v.videoHeight;
+    c.width = W; c.height = H;
     c.getContext("2d").drawImage(v, 0, 0);
-    setPhoto(c.toDataURL("image/jpeg", 0.85));
-    setContourNorm(liveContour.current);
+    const dataUrl = c.toDataURL("image/jpeg", 0.85);
+    const info = { w: W, h: H, src: "live" };
+    setPhoto(dataUrl);
+    setPhotoInfo(info);
+    setOutlines({});
+    const live = liveContour.current;
+    if (live) {
+      // show the colour outline straight away, then let the AI refine it
+      refine(live.map((p) => ({ x: p.x * W, y: p.y * H })), "colour");
+      const cx = live.reduce((t, p) => t + p.x, 0) / live.length, cy = live.reduce((t, p) => t + p.y, 0) / live.length;
+      runAi(dataUrl, info, { x: cx, y: cy }, { auto: true });
+    } else {
+      setInk(null); setChoice(null); // nothing detected: the user taps the pot on the photo
+    }
+    setContourNorm(null);
     streamRef.current?.getTracks().forEach((t) => t.stop());
-    setStage("ref");
+    setStage("trace");
   };
+
+  // load a top-down photo and go straight to tracing
+  const loadPhoto = (dataUrl) => {
+    const img = new Image();
+    img.onload = () => {
+      const info = { w: img.naturalWidth, h: img.naturalHeight, src: "photo" };
+      setPhoto(dataUrl);
+      setPhotoInfo(info);
+      setInk(null); setChoice(null); setCardScale(null); setOutlines({}); setAiNote(null);
+      setStage("trace");
+      runAi(dataUrl, info, { x: 0.5, y: 0.5 }, { auto: true }); // pots are usually in the middle
+    };
+    img.src = dataUrl;
+  };
+
+  // a photo taken from the "next pot" button on the pots page arrives ready to trace
+  useEffect(() => { if (initialPhoto) loadPhoto(initialPhoto); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Picker cancelled while waiting for the next pot: close the window and return to
+  // the pots list, whose button opens the camera directly. (React doesn't attach the
+  // "cancel" event to file inputs, so it is added by hand. Browsers without it keep
+  // the "Next pot" screen as a fallback.)
+  const stageRef = useRef(stage);
+  useEffect(() => { stageRef.current = stage; }, [stage]);
+  useEffect(() => {
+    const input = fileRef.current;
+    if (!input) return;
+    const onCancel = () => { if (stageRef.current === "traceReady") onClose(); };
+    input.addEventListener("cancel", onCancel);
+    return () => input.removeEventListener("cancel", onCancel);
+  }, [onClose]);
 
   const handleFile = (e, forHeight) => {
     const f = e.target.files?.[0];
     if (!f) return;
     const reader = new FileReader();
     reader.onload = () => {
-      if (forHeight) { setHPhoto(reader.result); setHLines([]); }
-      else { setPhoto(reader.result); setContourNorm(null); setStage("ref"); }
+      if (forHeight) { setHPhoto(reader.result); setHLines([]); return; }
+      loadPhoto(reader.result);
     };
     reader.readAsDataURL(f);
     e.target.value = "";
   };
 
-  // Run ink-to-shape on an outline (screen px) and preselect the best guess
-  const refine = (stroke, box) => {
-    const rec = recognizeShape(stroke);
-    setInk({ stroke, box, rec });
-    setChoice(inkToShape ? rec.recommended : "raw");
-  };
+  // screen px on the displayed photo -> the photo's own px
+  const toPhotoPx = (box) => photoInfo.w / box.w;
 
-  // reference line drawn -> compute scale; a live-detected contour goes straight to refinement
-  const onRefLine = (line, box) => {
-    const px = Math.hypot(line.x2 - line.x1, line.y2 - line.y1);
-    setScale(refLen / px);
-    if (contourNorm) refine(contourNorm.map((p) => ({ x: p.x * box.w, y: p.y * box.h })), box);
-    setStage("trace");
+  const onTapPhoto = (pt, box) => {
+    if (!photo || !photoInfo) return;
+    if (aiReady === false) { setAiNote("AI outlining isn't available here. Draw around the pot instead."); return; }
+    runAi(photo, photoInfo, { x: pt.x / box.w, y: pt.y / box.h });
   };
 
   const onTraceDone = (pts, box) => {
-    if (!scale) return;
-    refine(pts, box);
+    aiRun.current++; setAiBusy(false); setAiNote(null); // a hand drawing wins over any pending AI result
+    const f = toPhotoPx(box);
+    refine(pts.map((p) => ({ x: p.x * f, y: p.y * f })));
+  };
+
+  const onCardLine = (line, box) => {
+    const len = Math.hypot(line.x2 - line.x1, line.y2 - line.y1) * toPhotoPx(box);
+    setCardScale(refLen / len);
   };
 
   const toggleInkToShape = () => {
@@ -1092,27 +1334,97 @@ function ScanModal({ onClose, onSave }) {
   };
 
   const chosen = ink && choice ? ink.rec.options.find((o) => o.kind === choice) : null;
+  // a remembered scale only transfers to an image from the same camera mode and resolution
+  const lastUsable = lastScale && photoInfo && lastScale.src === photoInfo.src && lastScale.w === photoInfo.w ? lastScale.value : null;
+  const scale = useMemo(() => {
+    if (!chosen) return null;
+    if (sizeMethod === "type") { const t = parseFloat(typedCm); return t > 0 ? t / longSide(chosen.outline) : null; }
+    if (sizeMethod === "card") return cardScale;
+    if (sizeMethod === "last") return lastUsable;
+    return null;
+  }, [chosen, sizeMethod, typedCm, cardScale, lastUsable]);
   const chosenFp = useMemo(() => (chosen && scale ? chosen.toFp(scale) : null), [chosen, scale]);
-  const norm = (pts) => pts.map((p) => ({ x: p.x / ink.box.w, y: p.y / ink.box.h }));
-  const clearInk = () => { setInk(null); setChoice(null); setContourNorm(null); };
+  const norm = (pts) => pts.map((p) => ({ x: p.x / photoInfo.w, y: p.y / photoInfo.h }));
+  const clearInk = () => { aiRun.current++; setAiBusy(false); setInk(null); setChoice(null); setOutlines({}); };
 
+  const goSize = () => {
+    // "same as last pot" carries on without asking (when the scale transfers to this photo)
+    if (sizeLock === "last" && lastUsable && !showAllSizing) { setSizeMethod("last"); setStage("height"); return; }
+    // "card" carries on: go straight to marking the card on the new photo
+    if (sizeLock === "card" && !showAllSizing) setSizeMethod("card");
+    else if (sizeMethod === "last" && !lastUsable) setSizeMethod("type");
+    setStage("size");
+  };
+  const changeSizing = () => { setShowAllSizing(true); setStage("size"); };
+
+  const potWidthCm = chosenFp ? fpLongSideCm(chosenFp) : null;
+  const hRefCm = hRef === "pot" && potWidthCm ? potWidthCm : refLen;
   const onHeightLine = (line) => {
     const next = [...hLines, line];
     setHLines(next);
     if (next.length === 2) {
       const px = (l) => Math.hypot(l.x2 - l.x1, l.y2 - l.y1);
-      setHVal(+((px(next[1]) / px(next[0])) * refLen).toFixed(1));
+      setHVal(+((px(next[1]) / px(next[0])) * hRefCm).toFixed(1)); setHFromLast(false);
       setStage("height");
     }
   };
 
-  const save = () => {
-    onSave({ footprint: chosenFp, h: hVal, photo, heightPhoto: hPhoto });
-    // reset for the next pot, keep scanning (the ink-to-shape setting is kept)
-    setPhoto(null); setContourNorm(null); setScale(null); setInk(null); setChoice(null);
-    setHVal(15); setHLines([]); setHPhoto(null); setStage("mode");
-    setSavedFlash(true); setTimeout(() => setSavedFlash(false), 1500);
+  const resetPot = () => {
+    aiRun.current++; setAiBusy(false); setAiNote(null); setOutlines({});
+    setPhoto(null); setPhotoInfo(null); setContourNorm(null); setInk(null); setChoice(null);
+    setTypedCm(""); setCardScale(null);
+    setHLines([]); setHPhoto(null);
+    setShowAllSizing(false); setSaved(false);
   };
+
+  // Start capturing the next pot in the given mode. Called from a tap, so the
+  // photo picker is allowed to open straight away.
+  const startCapture = (mode) => {
+    resetPot();
+    if (mode === "live") { setCamError(null); setStage("live"); }
+    else { setStage("traceReady"); fileRef.current?.click(); }
+  };
+
+  // discreet mode switch: changes the batch mode and restarts capture in it
+  const switchMode = (mode) => {
+    onBatchMode(mode);
+    startCapture(mode);
+  };
+
+  // the batch's capture mode: fixed by the first saved pot
+  const currentMode = () => batchMode || (photoInfo?.src === "live" ? "live" : "trace");
+
+  // Save this pot once. The first saved pot fixes the batch mode; card and
+  // same-as-last sizing carry over to the next pots, typed sizing asks again.
+  const heightOk = parseFloat(hVal) > 0;
+  const commit = () => {
+    if (saved || !heightOk) return;
+    onSave({ footprint: chosenFp, h: parseFloat(hVal), photo, heightPhoto: hPhoto });
+    // remember this photo's scale for "same as last pot" (useful with the phone on a stand)
+    onScale({ value: scale, src: photoInfo.src, w: photoInfo.w });
+    onBatchMode(currentMode());
+    onSizeLock(sizeMethod === "type" ? null : sizeMethod);
+    setSaved(true);
+  };
+
+  // Scan next: save if needed, then straight back to the camera
+  const scanNext = () => {
+    if (!heightOk) return;
+    const mode = currentMode();
+    commit();
+    startCapture(mode);
+    setHFromLast(true); // the next pot starts from this height, labelled as such
+    setSavedFlash(true); setTimeout(() => setSavedFlash(false), 1800);
+  };
+
+  const closeWindow = () => {
+    if (stage === "height" && !saved && chosenFp && heightOk)
+      onDiscard?.({ footprint: chosenFp, h: parseFloat(hVal), photo, heightPhoto: hPhoto });
+    onClose();
+  };
+
+  // where this pot is in the capture: Shape -> Size -> Height
+  const stepIndex = { live: 0, traceReady: 0, trace: 0, size: 1, height: 2, heightPhoto: 2 }[stage];
 
   const banner = (title, tip) => (
     <div style={{ background: "var(--ink)", color: "#F6EFE6", borderRadius: 12, padding: "10px 14px", marginBottom: 10, minHeight: 86, boxSizing: "border-box" }}>
@@ -1121,20 +1433,78 @@ function ScanModal({ onClose, onSave }) {
     </div>
   );
 
+  const sizeOption = (id, icon, title, sub, body) => {
+    const on = sizeMethod === id;
+    return (
+      <div style={{ ...card, padding: 12, borderColor: on ? "var(--glaze)" : "var(--line)", borderWidth: on ? 2 : 1.5, background: on ? "#F0F5F3" : "#fff" }}>
+        <button onClick={() => setSizeMethod(id)} style={{ display: "block", width: "100%", textAlign: "left", background: "none", border: "none", padding: 0, cursor: "pointer", fontFamily: "inherit", color: "var(--ink)" }}>
+          <div style={{ fontWeight: 700, fontSize: 15 }}>{icon} {title}</div>
+          <div style={{ fontSize: 12.5, color: "var(--muted)", lineHeight: 1.45 }}>{sub}</div>
+        </button>
+        {on && body && <div style={{ marginTop: 10 }}>{body}</div>}
+      </div>
+    );
+  };
+
   return (
     // anchored to the top (not centred) so the photo stays put while content below it changes
     <div style={{ position: "fixed", inset: 0, background: "rgba(30,22,16,0.55)", zIndex: 50, display: "flex", alignItems: "flex-start", justifyContent: "center", padding: "3vh 14px 14px", backdropFilter: "blur(3px)" }}>
       <div style={{ background: "var(--bisque)", borderRadius: 22, width: "min(560px, 100%)", maxHeight: "94vh", overflowY: "auto", padding: 22, border: "1.5px solid var(--line)", boxShadow: "0 30px 60px rgba(43,34,28,0.35)" }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 12 }}>
           <h2 style={{ fontFamily: "var(--display)", fontSize: 26, margin: 0 }}>
-            Scan a pot {savedFlash && <span style={{ fontSize: 14, color: "var(--glaze)", fontFamily: "var(--body)" }}>✓ saved</span>}
+            Scan a pot {savedFlash && <span role="status" style={{ fontSize: 14, color: "var(--glaze)", fontFamily: "var(--body)" }}>✓ {plural(potCount, "pot")} so far</span>}
           </h2>
-          <button onClick={onClose} style={btnGhost}>✕ close</button>
+          {/* the height screen has its own Close beside Save, so one close control per screen */}
+          {stage !== "height" && <button onClick={closeWindow} style={btnGhost}>✕ close</button>}
         </div>
 
         <input ref={fileRef} type="file" accept="image/*" capture="environment" onChange={(e) => handleFile(e, false)} style={{ display: "none" }} />
         <input ref={hFileRef} type="file" accept="image/*" capture="environment" onChange={(e) => handleFile(e, true)} style={{ display: "none" }} />
         <canvas ref={workRef} style={{ display: "none" }} />
+
+        {/* progress through this pot (goal gradient) + discreet mode switch */}
+        {stepIndex !== undefined && (
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, margin: "-4px 0 8px", fontSize: 11.5, color: "var(--muted)", flexWrap: "wrap" }}>
+            <ol aria-label="Steps for this pot" style={{ display: "flex", gap: 4, listStyle: "none", margin: 0, padding: 0, alignItems: "center" }}>
+              {["Shape", "Size", "Height"].map((label, i) => (
+                <li key={label} aria-current={i === stepIndex ? "step" : undefined} style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                  <span style={{ width: 18, height: 18, borderRadius: 9, display: "inline-flex", alignItems: "center", justifyContent: "center", fontSize: 10.5, fontWeight: 700,
+                    background: i < stepIndex ? "var(--glaze)" : i === stepIndex ? "var(--ink)" : "transparent",
+                    color: i <= stepIndex ? "#fff" : "var(--muted)", border: i > stepIndex ? "1px solid var(--line)" : "none" }}>{i < stepIndex ? "✓" : i + 1}</span>
+                  <span style={{ fontWeight: i === stepIndex ? 700 : 400, color: i === stepIndex ? "var(--ink)" : "var(--muted)" }}>{label}</span>
+                  {i < 2 && <span aria-hidden="true" style={{ color: "var(--line)", margin: "0 2px" }}>—</span>}
+                </li>
+              ))}
+            </ol>
+            {(stage === "live" || stage === "traceReady" || stage === "trace") && (
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <span>{batchMode ? "Batch mode" : "Mode"}</span>
+            <span role="group" aria-label="Capture mode" style={{ display: "inline-flex", border: "1px solid var(--line)", borderRadius: 14, overflow: "hidden", background: "#fff" }}>
+              {[["live", "🎥 Live"], ["trace", "✏️ Trace"]].map(([m, label]) => {
+                // a live capture being checked is still live mode
+                const on = (stage === "live" || (stage === "trace" && photoInfo?.src === "live") ? "live" : "trace") === m;
+                return (
+                  <button key={m} aria-pressed={on} onClick={() => !on && switchMode(m)} style={{
+                    border: "none", padding: "3px 9px", fontSize: 11.5, fontFamily: "inherit", cursor: on ? "default" : "pointer",
+                    background: on ? "var(--ink)" : "transparent", color: on ? "var(--bisque)" : "var(--muted)", fontWeight: on ? 700 : 400,
+                  }}>{label}</button>
+                );
+              })}
+            </span>
+            </span>
+            )}
+          </div>
+        )}
+
+        {stage === "traceReady" && (
+          <>
+            {banner("Next pot", "Take a top-down photo of the next pot, then trace it.")}
+            <button style={{ ...btnPrimary, width: "100%", padding: "16px 20px", fontSize: 16 }} onClick={() => fileRef.current.click()}>
+              📷 Take photo of the next pot
+            </button>
+            <button style={{ ...btnGhost, marginTop: 10 }} onClick={onClose}>done for now</button>
+          </>
+        )}
 
         {stage === "mode" && (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -1147,9 +1517,8 @@ function ScanModal({ onClose, onSave }) {
               <div style={{ fontFamily: "var(--display)", fontSize: 18, fontWeight: 700 }}>✏️ Photo + trace by hand</div>
               <div style={{ fontSize: 13, color: "var(--muted)", lineHeight: 1.5 }}>Take a top-down photo, then draw the pot's outline with your finger. Works for any shape — figure-8s, ovals, slab boxes.</div>
             </button>
-            <div style={{ display: "flex", gap: 14, alignItems: "flex-end", flexWrap: "wrap" }}>
-              <Num label="Reference length" value={refLen} onChange={setRefLen} step={0.01} />
-              <div style={{ fontSize: 12, color: "var(--muted)", maxWidth: 250 }}>Place a reference card (credit card = 8.56 cm) beside the pot, in the same plane as its widest point.</div>
+            <div style={{ fontSize: 12.5, color: "var(--muted)", lineHeight: 1.5 }}>
+              No reference card needed — you'll set the size after capturing the shape. For the most precise size, you can still put a credit card beside the pot.
             </div>
           </div>
         )}
@@ -1157,8 +1526,10 @@ function ScanModal({ onClose, onSave }) {
         {stage === "live" && (
           <>
             {banner("Live outline detection", contourNorm
-              ? "Capture when the outline hugs the pot. Plain background, even light and a level phone work best."
-              : "Hold the phone level above the pot, on a plain surface. Looking for it…")}
+              ? "Capture when the outline hugs the pot. The AI tidies it up after capture."
+              : aiReady !== false
+                ? "Hold the phone level above the pot. No outline yet? Capture anyway and tap the pot."
+                : "Hold the phone level above the pot, on a plain surface. Looking for it…")}
             <div style={{ position: "relative", borderRadius: 14, overflow: "hidden", border: "1.5px solid var(--line)" }}>
               <video ref={videoRef} playsInline muted style={{ width: "100%", display: "block" }} />
               <canvas ref={maskRef} style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }} />
@@ -1179,7 +1550,8 @@ function ScanModal({ onClose, onSave }) {
               </div>
             </div>
             <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 10, flexWrap: "wrap" }}>
-              <button style={{ ...btnPrimary, opacity: contourNorm ? 1 : 0.5 }} disabled={!contourNorm} onClick={captureLive}>📸 Capture outline</button>
+              <button style={{ ...btnPrimary, opacity: contourNorm || aiReady !== false ? 1 : 0.5 }} disabled={!contourNorm && aiReady === false}
+                onClick={captureLive}>{contourNorm || aiReady === false ? "📸 Capture outline" : "📸 Capture, then tap the pot"}</button>
               <button style={{ ...btnGhost, ...(maskView ? { background: "var(--glaze)", color: "#fff", borderColor: "var(--glaze)" } : {}) }}
                 onClick={() => setMaskView(!maskView)}>👁 mask view</button>
               <button style={btnGhost} onClick={() => setStage("mode")}>back</button>
@@ -1187,28 +1559,40 @@ function ScanModal({ onClose, onSave }) {
           </>
         )}
 
-        {stage === "ref" && photo && (
+        {stage === "trace" && photo && photoInfo && (
           <>
-            {banner("Mark the reference", `Drag a line along the reference card's long edge (${refLen} cm).`)}
-            <MeasureSurface img={photo} mode="line" onLine={onRefLine} contourNorm={contourNorm} />
-            <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
-              <button style={btnGhost} onClick={() => { setPhoto(null); setContourNorm(null); setStage("mode"); }}>retake</button>
-            </div>
-          </>
-        )}
+            {aiBusy
+              ? banner("✨ Finding the pot…", "The AI is outlining it on your phone.")
+              : !ink
+                ? (aiReady === false
+                    ? banner("Trace the pot", aiNote || "Draw around the widest outline in one stroke. Wobbles get tidied up.")
+                    : banner("Tap the pot", aiNote || "The AI outlines it for you. Or draw around it by hand."))
+                : banner(
+                    choice === ink.rec.recommended && choice !== "raw" && choice !== "smooth"
+                      ? `✨ Recognised: ${chosen.label(null)}`
+                      : chosen.label(null),
+                    aiNote || (ink.source === "ai"
+                      ? "Outlined by AI. Not right? Tap the pot again, or draw around it by hand."
+                      : "Wrong shape? Tap another option. To redraw, just draw on the photo again."))}
 
-        {stage === "trace" && photo && (
-          <>
-            {!ink
-              ? banner("Trace the pot", "Draw around the widest outline in one stroke. Wobbles get tidied up.")
-              : banner(
-                  choice === ink.rec.recommended && choice !== "raw" && choice !== "smooth"
-                    ? `✨ Recognised: ${chosen.label(scale)}`
-                    : chosen.label(scale),
-                  "Wrong shape? Tap another option. To redraw, just draw on the photo again.")}
-
-            <MeasureSurface img={photo} mode="trace" onTrace={onTraceDone}
+            <MeasureSurface img={photo} mode="trace" onTrace={onTraceDone} onTap={onTapPhoto} busy={aiBusy}
               overlay={ink && chosen ? { raw: choice === "raw" ? null : norm(ink.stroke), shape: norm(chosen.outline) } : null} />
+
+            {/* which outline is in use, with a quiet way back to the other one */}
+            {ink && !aiBusy && (ink.source === "ai" || ink.source === "colour") && (outlines.ai && outlines.colour) && (
+              <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 8, fontSize: 12.5, color: "var(--muted)", flexWrap: "wrap" }}>
+                <span>Outline from</span>
+                {[["ai", "✨ AI"], ["colour", "Colour detection"]].map(([src, label]) => {
+                  const on = ink.source === src;
+                  return (
+                    <button key={src} aria-pressed={on} onClick={() => !on && refine(outlines[src], src)} style={{
+                      padding: "4px 10px", borderRadius: 14, fontSize: 12.5, fontFamily: "inherit", cursor: on ? "default" : "pointer",
+                      border: `1px solid ${on ? "var(--ink)" : "var(--line)"}`, background: on ? "var(--ink)" : "#fff", color: on ? "var(--bisque)" : "var(--ink)",
+                    }}>{label}</button>
+                  );
+                })}
+              </div>
+            )}
 
             {/* Ink-to-shape toggle */}
             <button onClick={toggleInkToShape} style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 10, background: "none", border: "none", padding: 0, cursor: "pointer", fontFamily: "inherit", color: "var(--ink)" }}>
@@ -1238,9 +1622,62 @@ function ScanModal({ onClose, onSave }) {
             )}
 
             <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
-              {ink && <button style={btnPrimary} onClick={() => setStage("height")}>Use this shape →</button>}
+              {ink && <button style={btnPrimary} onClick={goSize}>Use this shape →</button>}
               {ink && <button style={btnGhost} onClick={clearInk}>clear</button>}
-              <button style={btnGhost} onClick={() => { setPhoto(null); clearInk(); setScale(null); setStage("mode"); }}>retake</button>
+              <button style={btnGhost} onClick={() => (batchMode ? startCapture(batchMode) : (resetPot(), setStage("mode")))}>retake</button>
+            </div>
+          </>
+        )}
+
+        {stage === "size" && photo && chosen && (
+          <>
+            {banner(chosenFp ? chosen.label(scale) : "How big is it?",
+              chosenFp ? "Looks right? Continue to the height." : "A photo alone can't tell size — a small cup up close looks like a big bowl far away. Pick one way to set it.")}
+
+            {sizeMethod === "card" ? (
+              <MeasureSurface img={photo} mode="line" onLine={onCardLine}
+                overlay={{ raw: null, shape: norm(chosen.outline) }} />
+            ) : (
+              <div style={{ display: "flex", justifyContent: "center", padding: 8, background: "#fff", borderRadius: 14, border: "1.5px solid var(--line)" }}>
+                {chosenFp ? <ShapePreview fp={chosenFp} /> : (
+                  <svg width={170} height={170} viewBox="-85 -85 170 170">
+                    {(() => {
+                      const pts = chosen.outline, cx = pts.reduce((s, p) => s + p.x, 0) / pts.length, cy = pts.reduce((s, p) => s + p.y, 0) / pts.length;
+                      const s = 140 / longSide(pts);
+                      return <polygon points={pts.map((p) => `${(p.x - cx) * s},${(p.y - cy) * s}`).join(" ")} fill="var(--glaze)" opacity={0.7} stroke="var(--ink)" strokeWidth={1.5} />;
+                    })()}
+                    <text y={80} textAnchor="middle" fontSize={11} fill="var(--muted)" style={{ fontFamily: "var(--body)" }}>size not set yet</text>
+                  </svg>
+                )}
+              </div>
+            )}
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 12 }}>
+              {!(sizeLock === "card" && !showAllSizing) && sizeOption("type", "📏", "Type its widest measurement", "Quickest. Measure straight across the widest part with a ruler — for a round pot, that's its diameter.",
+                <label style={labelStyle}>
+                  Widest measurement
+                  <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <input type="number" inputMode="decimal" step={0.1} min={0} value={typedCm} placeholder="e.g. 12.5" autoFocus
+                      onChange={(e) => setTypedCm(e.target.value)} style={{ ...inputStyle, width: 110 }} />
+                    <span style={{ fontSize: 12, textTransform: "none", letterSpacing: 0 }}>cm</span>
+                  </span>
+                </label>)}
+              {sizeOption("card", "💳", "Use a card in the photo", "Most precise, especially for odd shapes. Drag a line along the card's long edge on the photo above.",
+                <div style={{ display: "flex", gap: 12, alignItems: "flex-end", flexWrap: "wrap" }}>
+                  <Num label="Card length" value={refLen} onChange={(v) => { setRefLen(v); setCardScale(null); }} step={0.01} />
+                  <span style={{ fontSize: 12, color: "var(--muted)", paddingBottom: 9 }}>{cardScale ? "✓ line marked — drag again to redo" : "credit card = 8.56 cm"}</span>
+                </div>)}
+              {sizeLock === "card" && !showAllSizing && (
+                <button onClick={() => setShowAllSizing(true)} style={{ alignSelf: "flex-start", background: "none", border: "none", padding: 0, color: "var(--glaze)", fontWeight: 700, cursor: "pointer", fontFamily: "inherit", fontSize: 12.5 }}>
+                  Using the card for this batch · use a different method
+                </button>
+              )}
+              {lastUsable && !(sizeLock === "card" && !showAllSizing) && sizeOption("last", "↻", "Same as last pot", "For batches with the phone on a stand at a fixed height. Only accurate if the camera was the same distance from the shelf.", null)}
+            </div>
+
+            <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
+              <button style={{ ...btnPrimary, opacity: chosenFp ? 1 : 0.5 }} disabled={!chosenFp} onClick={() => setStage("height")}>Continue →</button>
+              <button style={btnGhost} onClick={() => setStage("trace")}>← shape</button>
             </div>
           </>
         )}
@@ -1251,25 +1688,63 @@ function ScanModal({ onClose, onSave }) {
             <div style={{ display: "flex", justifyContent: "center", padding: 8, background: "#fff", borderRadius: 14, border: "1.5px solid var(--line)", marginBottom: 12 }}>
               <ShapePreview fp={chosenFp} />
             </div>
-            <div style={{ display: "flex", gap: 14, alignItems: "flex-end", flexWrap: "wrap" }}>
-              <Num label="Height" value={hVal} onChange={setHVal} step={0.1} min={0.1} />
+            {/* once saved, the pot is edited from its info panel instead */}
+            <fieldset disabled={saved} style={{ border: "none", padding: 0, margin: 0, display: "flex", gap: 14, alignItems: "flex-end", flexWrap: "wrap", opacity: saved ? 0.6 : 1 }}>
+              <label style={labelStyle}>
+                Height
+                <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <input type="number" inputMode="decimal" step={0.1} min={0} value={hVal} placeholder="e.g. 10"
+                    autoFocus={!heightOk} aria-invalid={!heightOk}
+                    onChange={(e) => { setHVal(e.target.value); setHFromLast(false); }}
+                    style={{ ...inputStyle, width: 100, borderColor: heightOk ? "var(--line)" : "var(--ember)" }} />
+                  <span style={{ fontSize: 12, textTransform: "none", letterSpacing: 0 }}>cm</span>
+                </span>
+              </label>
               <button style={btnGhost} onClick={() => { setHLines([]); hFileRef.current.click(); setStage("heightPhoto"); }}>📷 measure from a side photo</button>
-              <button style={btnPrimary} onClick={save}>Save & scan next →</button>
-            </div>
+            </fieldset>
+            {!saved && (heightOk && hFromLast
+              ? <p style={{ fontSize: 12.5, color: "var(--glaze)", fontWeight: 700, margin: "8px 0 0" }}>Same height as the last pot. Change it if this one differs.</p>
+              : !heightOk && <p style={{ fontSize: 12.5, color: "var(--clay)", margin: "8px 0 0" }}>Enter the height to save this pot.</p>)}
             <p style={{ fontSize: 12, color: "var(--muted)", margin: "10px 0 0" }}>
-              Footprint: {describeFp(chosenFp)}. Everything stays editable in the pot's info panel.
+              Footprint: {describeFp(chosenFp)}
+              {sizeMethod === "last" ? ", sized the same as the last pot" : sizeMethod === "card" ? ", sized from the card" : ""}.{" "}
+              {saved ? "Edit it any time from the pot's info panel." : (
+                <button onClick={changeSizing} style={{ background: "none", border: "none", padding: 0, color: "var(--glaze)", fontWeight: 700, cursor: "pointer", fontFamily: "inherit", fontSize: 12 }}>change size</button>
+              )}
             </p>
+            <div style={{ display: "flex", gap: 8, marginTop: 14, flexWrap: "wrap" }}>
+              <button style={btnGhost} onClick={closeWindow}>Close</button>
+              <button style={{ ...btnGhost, ...(saved ? { background: "var(--glaze)", color: "#fff", borderColor: "var(--glaze)", cursor: "default" } : { borderColor: "var(--glaze)", color: "var(--glaze)", fontWeight: 700, opacity: heightOk ? 1 : 0.5 }) }}
+                disabled={saved || !heightOk} onClick={commit}>{saved ? "✓ Saved" : "Save"}</button>
+              <button style={{ ...btnPrimary, flex: 1, minWidth: 150, opacity: heightOk ? 1 : 0.5 }} disabled={!heightOk} onClick={scanNext}>Scan next →</button>
+            </div>
           </>
         )}
 
         {stage === "heightPhoto" && (
           <>
-            {banner(hPhoto ? (hLines.length === 0 ? "1 · Mark the reference" : "2 · Mark the height") : "Take a side-on photo",
-              hPhoto ? (hLines.length === 0 ? `Drag along the reference card's long edge (${refLen} cm), in the pot's plane.` : "Drag from the pot's base to its top.") : "Photograph the pot from the side with the reference card beside it.")}
+            {banner(
+              hPhoto ? (hLines.length === 0 ? "1 · Mark something of known size" : "2 · Mark the height") : "Take a side-on photo",
+              hPhoto
+                ? (hLines.length === 0
+                    ? (hRef === "pot" ? `Drag across the pot's widest point, side to side (${potWidthCm.toFixed(1)} cm).` : `Drag along the card's long edge (${refLen} cm), in the pot's plane.`)
+                    : "Drag from the pot's base to its top.")
+                : "Photograph the pot from the side, at the pot's mid-height, square on.")}
             {hPhoto ? (
               <>
+                {hLines.length === 0 && (
+                  <div style={{ display: "flex", gap: 6, marginBottom: 8, flexWrap: "wrap" }}>
+                    {[["pot", `Pot's width (${potWidthCm.toFixed(1)} cm)`], ["card", `Card (${refLen} cm)`]].map(([id, label]) => (
+                      <button key={id} onClick={() => setHRef(id)} style={{
+                        padding: "6px 11px", borderRadius: 20, cursor: "pointer", fontFamily: "inherit", fontSize: 13, fontWeight: 700,
+                        border: `1.5px solid ${hRef === id ? "var(--glaze)" : "var(--line)"}`,
+                        background: hRef === id ? "var(--glaze)" : "#fff", color: hRef === id ? "#fff" : "var(--ink)",
+                      }}>{label}</button>
+                    ))}
+                  </div>
+                )}
                 <MeasureSurface img={hPhoto} mode="line" lines={hLines} onLine={onHeightLine} />
-                <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+                <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
                   <button style={btnGhost} onClick={() => setHLines(hLines.slice(0, -1))}>↩ undo line</button>
                   <button style={btnGhost} onClick={() => { setHPhoto(null); hFileRef.current.click(); }}>retake</button>
                   <button style={btnGhost} onClick={() => setStage("height")}>type it instead</button>
@@ -1303,16 +1778,16 @@ function ShapePreview({ fp }) {
 
 /* ---------------- Pot info panel ---------------- */
 
-function InfoModal({ pot, label, onChange, onClose, onRemove }) {
+function InfoModal({ pot, count, label, onChange, onClose, onRemove }) {
   const fp = pot.footprint;
   const setFp = (patch) => onChange({ footprint: { ...fp, ...patch } });
   const setOwner = (patch) => onChange({ owner: { ...pot.owner, ...patch } });
   return (
-    <div style={{ position: "fixed", inset: 0, background: "rgba(30,22,16,0.55)", zIndex: 50, display: "flex", alignItems: "center", justifyContent: "center", padding: 14, backdropFilter: "blur(3px)" }}>
+    <div style={{ position: "fixed", inset: 0, background: "rgba(30,22,16,0.55)", zIndex: 50, display: "flex", alignItems: "flex-start", justifyContent: "center", padding: "3vh 14px 14px", backdropFilter: "blur(3px)" }}>
       <div style={{ background: "var(--bisque)", borderRadius: 22, width: "min(560px, 100%)", maxHeight: "94vh", overflowY: "auto", padding: 22, border: "1.5px solid var(--line)", boxShadow: "0 30px 60px rgba(43,34,28,0.35)" }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 14 }}>
-          <h2 style={{ fontFamily: "var(--display)", fontSize: 26, margin: 0 }}>Pot information</h2>
-          <button onClick={onClose} style={btnGhost}>✕ close</button>
+          <h2 style={{ fontFamily: "var(--display)", fontSize: 26, margin: 0 }}>{pot.name || label}{count > 1 ? ` × ${count}` : ""}</h2>
+          <button onClick={onClose} style={btnGhost}>Done</button>
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -1322,6 +1797,11 @@ function InfoModal({ pot, label, onChange, onClose, onRemove }) {
               <FootprintThumb fp={fp} color={pot.color} size={64} />
               <Txt label="Name" value={pot.name || ""} placeholder={label} onChange={(v) => onChange({ name: v || null })} />
             </div>
+            {count > 1 && (
+              <p style={{ fontSize: 12.5, color: "var(--muted)", margin: "10px 0 0" }}>
+                {count} identical pieces. Changes here apply to all of them.
+              </p>
+            )}
           </div>
 
           {/* dimensions */}
@@ -1351,7 +1831,7 @@ function InfoModal({ pot, label, onChange, onClose, onRemove }) {
               <Num label="Height" value={pot.h} onChange={(v) => onChange({ h: v })} step={0.1} min={0.1} />
             </div>
             <p style={{ fontSize: 12.5, color: "var(--muted)", margin: "10px 0 0" }}>
-              Footprint: {describeFp(fp)} · extruded to {pot.h} cm
+              Footprint: {describeFp(fp)} · {pot.h} cm tall
             </p>
           </div>
 
@@ -1390,13 +1870,13 @@ function InfoModal({ pot, label, onChange, onClose, onRemove }) {
           <div style={card}>
             <div style={{ fontFamily: "var(--display)", fontSize: 17, marginBottom: 8 }}>Firing history</div>
             {pot.firings.length === 0 ? (
-              <p style={{ fontSize: 13, color: "var(--muted)", margin: 0 }}>Not fired yet — dates are added automatically when you log a firing from the load plan.</p>
+              <p style={{ fontSize: 13, color: "var(--muted)", margin: 0 }}>Not fired yet. Dates are added automatically when you log a firing from the load plan.</p>
             ) : (
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                 {pot.firings.map((d, i) => (
                   <span key={i} style={{ background: "var(--ink)", color: "var(--bisque)", borderRadius: 20, padding: "4px 12px", fontSize: 13, display: "inline-flex", alignItems: "center", gap: 6 }}>
                     🔥 {d}
-                    <button onClick={() => onChange({ firings: pot.firings.filter((_, j) => j !== i) })}
+                    <button aria-label={`remove firing on ${d}`} onClick={() => onChange({ firings: pot.firings.filter((_, j) => j !== i) })}
                       style={{ background: "none", border: "none", color: "var(--bisque)", cursor: "pointer", fontSize: 13, padding: 0 }}>✕</button>
                   </span>
                 ))}
@@ -1404,8 +1884,9 @@ function InfoModal({ pot, label, onChange, onClose, onRemove }) {
             )}
           </div>
 
-          <button onClick={() => { onRemove(); onClose(); }} style={{ ...btnGhost, color: "var(--clay)", borderColor: "var(--clay)", alignSelf: "flex-start" }}>
-            remove this pot
+          {/* destructive action kept away from everyday controls (undo is offered afterwards) */}
+          <button onClick={() => { onRemove(); onClose(); }} style={{ ...btnGhost, color: "var(--clay)", borderColor: "var(--clay)", alignSelf: "flex-start", marginTop: 6 }}>
+            {count > 1 ? `Remove all ${count}` : "Remove this pot"}
           </button>
         </div>
       </div>
@@ -1502,52 +1983,113 @@ function StackSVG({ result, kiln }) {
 /* ---------------- Main App ---------------- */
 
 let potCounter = 0;
+let groupCounter = 0;
+
+const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
+const sizeLine = (pot) => {
+  const fp = pot.footprint;
+  const across = fp.type === "circle" ? `⌀ ${+fp.dia.toFixed(1)}` : fp.type === "rect" ? `${+fp.w.toFixed(1)} × ${+fp.d.toFixed(1)}` : `${+fpLongSideCm(fp).toFixed(1)} across`;
+  return `${across} · ${+(+pot.h).toFixed(1)} cm tall`;
+};
+
+function Toggle({ on }) {
+  return (
+    <span style={{ width: 46, height: 26, borderRadius: 13, flexShrink: 0, position: "relative", background: on ? "var(--glaze)" : "#D8C9B2", transition: "background 0.15s", display: "inline-block" }}>
+      <span style={{ position: "absolute", top: 3, left: on ? 23 : 3, width: 20, height: 20, borderRadius: "50%", background: "#fff", transition: "left 0.15s", boxShadow: "0 1px 3px rgba(0,0,0,0.3)" }} />
+    </span>
+  );
+}
+
+const stepBtn = {
+  width: 40, height: 40, borderRadius: 12, border: "1.5px solid var(--line)", background: "#fff",
+  fontSize: 20, lineHeight: 1, cursor: "pointer", color: "var(--ink)", fontFamily: "inherit",
+};
 
 export default function KilnLoadingPlanner() {
   const [tab, setTab] = useState("pots");
   const [pots, setPots] = useState([]);
   const [scanOpen, setScanOpen] = useState(false);
-  const [infoId, setInfoId] = useState(null);
+  const [lastScale, setLastScale] = useState(null); // for "same as last pot" sizing
+  const [batchMode, setBatchMode] = useState(null); // "live" | "trace", fixed by the first scanned pot
+  const [pendingPhoto, setPendingPhoto] = useState(null); // photo taken from the pots page, handed to the scan window
+  const [sizeLock, setSizeLock] = useState(null); // "card" | "last": sizing method carried over between pots
+  const [lastHeight, setLastHeight] = useState(null); // prefill for the next pot in a batch
+  const scanFileRef = useRef(null);
+  const [infoGroup, setInfoGroup] = useState(null);
+  const [toast, setToast] = useState(null); // { text, action, onAction }
+  const toastTimer = useRef(null);
   const [customKilns, setCustomKilns] = useState([]);
   const [kilnId, setKilnId] = useState(null);
+  const [changingKiln, setChangingKiln] = useState(false);
   const [addingKiln, setAddingKiln] = useState(false);
   const [newKiln, setNewKiln] = useState({ name: "", shape: "round", dia: 45, w: 40, d: 40, height: 45 });
   const [gap, setGap] = useState(0.6);
   const [headroom, setHeadroom] = useState(1.0);
   const [halfShelves, setHalfShelves] = useState(false);
-  const [manual, setManual] = useState({ name: "", type: "circle", dia: 12, w: 12, d: 12, h: 15 });
+  const [showManual, setShowManual] = useState(false);
+  const [manual, setManual] = useState({ name: "", type: "circle", dia: "", w: "", d: "", h: "" });
   const [fireDate, setFireDate] = useState(today());
   const [firingLog, setFiringLog] = useState([]);
+  const [loaded, setLoaded] = useState(() => new Set()); // shelves ticked off while loading
 
   const allKilns = [...PRESET_KILNS, ...customKilns];
   const kiln = allKilns.find((k) => k.id === kilnId) || null;
 
-  const addPot = ({ footprint, h, photo = null, heightPhoto = null, name = null }) => {
-    potCounter++;
-    setPots((p) => [...p, {
-      id: "pot" + potCounter + "_" + Date.now(), name: name || null,
-      footprint, h, photo, heightPhoto,
-      owner: { name: "", contact: "", date: today() },
-      firings: [],
-      color: POT_COLORS[(potCounter - 1) % POT_COLORS.length],
-    }]);
+  const showToast = (text, action, onAction) => {
+    clearTimeout(toastTimer.current);
+    setToast({ text, action, onAction });
+    toastTimer.current = setTimeout(() => setToast(null), 6000);
   };
-  const updatePot = (id, patch) => setPots((ps) => ps.map((p) => (p.id === id ? { ...p, ...patch } : p)));
-  const removePot = (id) => setPots((ps) => ps.filter((p) => p.id !== id));
 
-  // duplicates named base(1), base(2), ...
-  const duplicatePot = (pot, idx) => {
-    const base = (pot.name || `#${idx + 1}`).replace(/\(\d+\)$/, "");
-    const names = new Set(pots.map((q, i) => q.name || `#${i + 1}`));
-    let n = 1;
-    while (names.has(`${base}(${n})`)) n++;
-    addPot({
-      footprint: JSON.parse(JSON.stringify(pot.footprint)), h: pot.h,
-      photo: pot.photo, heightPhoto: pot.heightPhoto, name: `${base}(${n})`,
+  const newPot = (fields, groupId, color) => {
+    potCounter++;
+    return {
+      id: "pot" + potCounter + "_" + Date.now(), groupId, name: null,
+      owner: { name: "", contact: "", date: today() }, firings: [],
+      color, ...fields,
+    };
+  };
+  const addPot = ({ footprint, h, photo = null, heightPhoto = null, name = null }) => {
+    groupCounter++;
+    const groupId = "g" + groupCounter;
+    setPots((p) => [...p, newPot({ footprint, h, photo, heightPhoto, name }, groupId, POT_COLORS[(groupCounter - 1) % POT_COLORS.length])]);
+  };
+
+  // Identical pots share a group: one row "Mug × 3", one colour (law of similarity),
+  // but each stays its own pot for the planner, labelled Mug, Mug(1), Mug(2).
+  const groups = useMemo(() => {
+    const order = [], byId = {};
+    for (const p of pots) {
+      if (!byId[p.groupId]) { byId[p.groupId] = { groupId: p.groupId, members: [] }; order.push(byId[p.groupId]); }
+      byId[p.groupId].members.push(p);
+    }
+    return order.map((g, i) => ({ ...g, rep: g.members[0], base: g.members[0].name || `#${i + 1}` }));
+  }, [pots]);
+
+  const labeledPots = useMemo(() => groups.flatMap((g) =>
+    g.members.map((p, k) => ({ ...p, label: k === 0 ? g.base : `${g.base}(${k})` }))), [groups]);
+
+  const addCopy = (g) => {
+    const r = g.rep;
+    setPots((ps) => {
+      // insert after the group's last member so the list order stays stable
+      const last = ps.map((p) => p.groupId).lastIndexOf(g.groupId);
+      const copy = newPot({ name: r.name, footprint: JSON.parse(JSON.stringify(r.footprint)), h: r.h, photo: r.photo, heightPhoto: r.heightPhoto, owner: { ...r.owner } }, g.groupId, r.color);
+      return [...ps.slice(0, last + 1), copy, ...ps.slice(last + 1)];
     });
   };
-
-  const labeledPots = useMemo(() => pots.map((p, i) => ({ ...p, label: p.name || `#${i + 1}` })), [pots]);
+  const removeCopy = (g) => {
+    const lastId = g.members[g.members.length - 1].id;
+    setPots((ps) => ps.filter((p) => p.id !== lastId));
+  };
+  const updateGroup = (groupId, patch) => setPots((ps) => ps.map((p) => (p.groupId === groupId ? { ...p, ...patch } : p)));
+  const removeGroup = (g) => {
+    const snapshot = pots.map((p, i) => [i, p]).filter(([, p]) => p.groupId === g.groupId);
+    setPots((ps) => ps.filter((p) => p.groupId !== g.groupId));
+    showToast(`Removed ${g.base}${g.members.length > 1 ? ` × ${g.members.length}` : ""}`, "Undo", () => {
+      setPots((ps) => { const next = [...ps]; for (const [i, p] of snapshot) next.splice(Math.min(i, next.length), 0, p); return next; });
+    });
+  };
 
   const result = useMemo(() => {
     if (!kiln || pots.length === 0) return null;
@@ -1555,6 +2097,7 @@ export default function KilnLoadingPlanner() {
     r.headroom = headroom;
     return r;
   }, [labeledPots, kiln, gap, headroom, halfShelves]);
+  useEffect(() => { setLoaded(new Set()); }, [result]); // a new plan starts loading from scratch
 
   const shelfArea = kiln ? (kiln.shape === "round" ? Math.PI * (kiln.dia / 2) ** 2 : kiln.w * kiln.d) : 1;
 
@@ -1563,22 +2106,35 @@ export default function KilnLoadingPlanner() {
     const ids = new Set(result.layers.flatMap((l) => layerAllPots(l).map((p) => p.id)));
     setPots((ps) => ps.map((p) => (ids.has(p.id) ? { ...p, firings: [...p.firings, fireDate] } : p)));
     setFiringLog((log) => [{ date: fireDate, kiln: kiln.name, count: ids.size }, ...log]);
+    showToast(`Firing on ${fireDate} logged for ${plural(ids.size, "pot")}`);
   };
 
-  const infoPot = pots.find((p) => p.id === infoId);
-  const infoIdx = pots.findIndex((p) => p.id === infoId);
+  const infoG = groups.find((g) => g.groupId === infoGroup);
+
+  const manualReady = parseFloat(manual.h) > 0 && (manual.type === "circle" ? parseFloat(manual.dia) > 0 : parseFloat(manual.w) > 0 && parseFloat(manual.d) > 0);
+  const addManual = () => {
+    const fp = manual.type === "circle" ? { type: "circle", dia: parseFloat(manual.dia) } : { type: "rect", w: parseFloat(manual.w), d: parseFloat(manual.d) };
+    addPot({ footprint: fp, h: parseFloat(manual.h), name: manual.name || null });
+    setManual({ ...manual, name: "", dia: "", w: "", d: "", h: "" });
+  };
+
+  const placedCount = result ? result.layers.reduce((n, l) => n + layerAllPots(l).length, 0) : 0;
+  const leftOut = result ? [...result.overflow.flatMap((l) => layerAllPots(l)), ...result.unplaceable] : [];
+  const allLoaded = result && result.layers.length > 0 && loaded.size === result.layers.length;
 
   // floating action for the current tab
   let fab = null;
-  if (tab === "pots" && pots.length > 0) fab = <button style={btnGlaze} onClick={() => setTab("kiln")}>Done scanning → choose kiln</button>;
-  else if (tab === "kiln" && kiln) fab = <button style={btnGlaze} onClick={() => setTab("plan")}>Optimize load →</button>;
+  if (tab === "pots" && pots.length > 0) fab = <button style={btnGlaze} onClick={() => setTab("kiln")}>{kiln ? "Next: check the kiln →" : "Done scanning → choose kiln"}</button>;
+  else if (tab === "kiln" && kiln) fab = <button style={btnGlaze} onClick={() => setTab("plan")}>See the load plan →</button>;
   else if (tab === "plan" && result && result.layers.length > 0)
     fab = (
-      <span style={{ display: "flex", gap: 8, alignItems: "center", background: "var(--bisque)", border: "1.5px solid var(--line)", borderRadius: 14, padding: 6, boxShadow: "0 8px 24px rgba(43,34,28,0.25)" }}>
-        <input type="date" value={fireDate} onChange={(e) => setFireDate(e.target.value)} style={{ ...inputStyle, width: 140, padding: "8px" }} />
+      <span style={{ display: "flex", gap: 8, alignItems: "center", background: "var(--bisque)", border: `1.5px solid ${allLoaded ? "var(--clay)" : "var(--line)"}`, borderRadius: 14, padding: 6, boxShadow: "0 8px 24px rgba(43,34,28,0.25)" }}>
+        <input type="date" aria-label="Firing date" value={fireDate} onChange={(e) => setFireDate(e.target.value)} style={{ ...inputStyle, width: 140, padding: "8px" }} />
         <button style={btnPrimary} onClick={logFiring}>🔥 Log firing</button>
       </span>
     );
+
+  const sectionTitle = (t) => <div style={{ fontFamily: "var(--display)", fontSize: 17, fontWeight: 700 }}>{t}</div>;
 
   return (
     <div style={{ minHeight: "100vh", background: "var(--bisque)", color: "var(--ink)", fontFamily: "var(--body)" }}>
@@ -1588,11 +2144,15 @@ export default function KilnLoadingPlanner() {
         @import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,700;9..144,900&family=Albert+Sans:wght@400;600;700&display=swap');
         :root {
           --clay: #B54A24; --ember: #E07A3F; --bisque: #F6EFE6; --ink: #2B221C;
-          --line: #D8C9B2; --muted: #7A6B5C; --glaze: #3E6B62;
+          --line: #D8C9B2; --muted: #7A6B5C; --glaze: #3E6B62; --warn-bg: #FBE3D6;
           --display: 'Fraunces', serif; --body: 'Albert Sans', sans-serif;
         }
         * { box-sizing: border-box; }
         button:active { transform: translateY(1px); }
+        button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible { outline: 3px solid var(--ember); outline-offset: 2px; }
+        details > summary { list-style: none; cursor: pointer; }
+        details > summary::-webkit-details-marker { display: none; }
+        @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
       ` }} />
 
       <header style={{ padding: "26px 18px 14px", maxWidth: 760, margin: "0 auto" }}>
@@ -1603,7 +2163,7 @@ export default function KilnLoadingPlanner() {
         </div>
         <nav style={{ display: "flex", gap: 6, marginTop: 16, background: "#EDE1CE", padding: 5, borderRadius: 14, border: "1.5px solid var(--line)" }}>
           {[["pots", `Pots (${pots.length})`], ["kiln", kiln ? "Kiln ✓" : "Kiln"], ["plan", "Load plan"]].map(([id, label]) => (
-            <button key={id} onClick={() => setTab(id)} style={{
+            <button key={id} onClick={() => setTab(id)} aria-current={tab === id ? "page" : undefined} style={{
               flex: 1, padding: "10px 6px", borderRadius: 10, border: "none", cursor: "pointer",
               fontFamily: "var(--body)", fontWeight: 700, fontSize: 14,
               background: tab === id ? "var(--ink)" : "transparent",
@@ -1613,85 +2173,119 @@ export default function KilnLoadingPlanner() {
         </nav>
       </header>
 
-      <main style={{ maxWidth: 760, margin: "0 auto", padding: "6px 18px 130px" }}>
+      <main style={{ maxWidth: 760, margin: "0 auto", padding: "6px 18px 150px" }}>
 
         {/* ============ POTS TAB ============ */}
         {tab === "pots" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-            <button style={{ ...btnPrimary, width: "100%" }} onClick={() => setScanOpen(true)}>📷 Scan a pot — live detect or trace</button>
-
-            {/* half shelf toggle */}
-            <button onClick={() => setHalfShelves(!halfShelves)} style={{
-              ...card, cursor: "pointer", fontFamily: "inherit", textAlign: "left",
-              display: "flex", alignItems: "center", gap: 12,
-              borderColor: halfShelves ? "var(--glaze)" : "var(--line)",
-              borderWidth: halfShelves ? 2 : 1.5,
-              background: halfShelves ? "#F0F5F3" : "#fff",
-            }}>
-              <div style={{ width: 46, height: 26, borderRadius: 13, flexShrink: 0, position: "relative", background: halfShelves ? "var(--glaze)" : "#D8C9B2", transition: "background 0.15s" }}>
-                <div style={{ position: "absolute", top: 3, left: halfShelves ? 23 : 3, width: 20, height: 20, borderRadius: "50%", background: "#fff", transition: "left 0.15s", boxShadow: "0 1px 3px rgba(0,0,0,0.3)" }} />
-              </div>
-              <div>
-                <div style={{ fontWeight: 700, fontSize: 15, color: "var(--ink)" }}>My studio has half kiln shelves</div>
-                <div style={{ fontSize: 12.5, color: "var(--muted)", lineHeight: 1.5 }}>
-                  Allows split layers: half a shelf holds one tier of tall pots, the other half double-stacks two tiers of short pots under a ½ shelf.
-                </div>
-              </div>
-            </button>
-
-            {/* manual add */}
-            <div style={card}>
-              <div style={{ fontFamily: "var(--display)", fontSize: 17, marginBottom: 10 }}>Add manually</div>
-              <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
-                <Txt label="Name" value={manual.name} placeholder="e.g. Vase A" width={110} onChange={(v) => setManual({ ...manual, name: v })} />
-                <label style={labelStyle}>
-                  Shape
-                  <select value={manual.type} onChange={(e) => setManual({ ...manual, type: e.target.value })} style={{ ...inputStyle, padding: "9px 10px", fontSize: 14 }}>
-                    <option value="circle">Round</option>
-                    <option value="rect">Rectangular</option>
-                  </select>
-                </label>
-                {manual.type === "circle" ? (
-                  <Num label="Widest Ø" value={manual.dia} onChange={(v) => setManual({ ...manual, dia: v })} width={74} />
-                ) : (
-                  <>
-                    <Num label="Width" value={manual.w} onChange={(v) => setManual({ ...manual, w: v })} width={70} />
-                    <Num label="Depth" value={manual.d} onChange={(v) => setManual({ ...manual, d: v })} width={70} />
-                  </>
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            {/* In a trace batch this button opens the camera itself (a browser only allows
+                that straight from a tap), then the scan window opens with the photo ready. */}
+            <input ref={scanFileRef} type="file" accept="image/*" capture="environment" style={{ display: "none" }}
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                e.target.value = "";
+                if (!f) return;
+                const reader = new FileReader();
+                reader.onload = () => { setPendingPhoto(reader.result); setScanOpen(true); };
+                reader.readAsDataURL(f);
+              }} />
+            <div>
+              <button style={{ ...btnPrimary, width: "100%", padding: "15px 20px", fontSize: 16 }}
+                onClick={() => (batchMode === "trace" ? scanFileRef.current.click() : setScanOpen(true))}>
+                {batchMode === "trace" ? "📷 Photograph the next pot" : batchMode === "live" ? "🎥 Scan the next pot" : "📷 Scan a pot"}
+              </button>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginTop: 7, fontSize: 12, color: "var(--muted)", flexWrap: "wrap" }}>
+                <button onClick={() => setShowManual(!showManual)} aria-expanded={showManual}
+                  style={{ background: "none", border: "none", padding: "6px 0", color: "var(--glaze)", fontWeight: 700, cursor: "pointer", fontFamily: "inherit", fontSize: 13 }}>
+                  {showManual ? "− Hide size form" : "+ Add by size instead"}
+                </button>
+                {batchMode && (
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <span>Batch mode</span>
+                    <span role="group" aria-label="Batch capture mode" style={{ display: "inline-flex", border: "1px solid var(--line)", borderRadius: 14, overflow: "hidden", background: "#fff" }}>
+                      {[["live", "🎥 Live"], ["trace", "✏️ Trace"]].map(([m, label]) => {
+                        const on = batchMode === m;
+                        return (
+                          <button key={m} aria-pressed={on} onClick={() => setBatchMode(m)} style={{
+                            border: "none", padding: "4px 10px", fontSize: 12, fontFamily: "inherit", cursor: on ? "default" : "pointer",
+                            background: on ? "var(--ink)" : "transparent", color: on ? "var(--bisque)" : "var(--muted)", fontWeight: on ? 700 : 400,
+                          }}>{label}</button>
+                        );
+                      })}
+                    </span>
+                  </span>
                 )}
-                <Num label="Height" value={manual.h} onChange={(v) => setManual({ ...manual, h: v })} width={70} />
-                <button style={btnGhost} onClick={() => {
-                  const fp = manual.type === "circle" ? { type: "circle", dia: manual.dia } : { type: "rect", w: manual.w, d: manual.d };
-                  addPot({ footprint: fp, h: manual.h, name: manual.name || null });
-                  setManual({ ...manual, name: "" });
-                }}>+ add pot</button>
               </div>
             </div>
 
+            {/* manual add: collapsed by default, most pots come from scanning */}
+            {showManual && (
+              <div style={card}>
+                <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
+                  <Txt label="Name" value={manual.name} placeholder="e.g. Vase A" width={110} onChange={(v) => setManual({ ...manual, name: v })} />
+                  <label style={labelStyle}>
+                    Shape
+                    <select value={manual.type} onChange={(e) => setManual({ ...manual, type: e.target.value })} style={{ ...inputStyle, padding: "9px 10px", fontSize: 14 }}>
+                      <option value="circle">Round</option>
+                      <option value="rect">Rectangular</option>
+                    </select>
+                  </label>
+                  {(manual.type === "circle" ? [["dia", "Widest Ø"]] : [["w", "Width"], ["d", "Depth"]]).concat([["h", "Height"]]).map(([k, label]) => (
+                    <label key={k} style={labelStyle}>
+                      {label}
+                      <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <input type="number" inputMode="decimal" step={0.1} min={0} value={manual[k]} placeholder="cm"
+                          onChange={(e) => setManual({ ...manual, [k]: e.target.value })} style={{ ...inputStyle, width: 74 }} />
+                      </span>
+                    </label>
+                  ))}
+                  <button style={{ ...btnGhost, opacity: manualReady ? 1 : 0.5 }} disabled={!manualReady} onClick={addManual}>Add pot</button>
+                </div>
+              </div>
+            )}
+
             {/* pot list */}
             {pots.length === 0 ? (
-              <p style={{ color: "var(--muted)", textAlign: "center", padding: "18px 0" }}>
-                No pots yet — scan or add your first piece. Each pot is stored as its top-down footprint extruded to its height, so figure-8s and slab boxes pack as themselves, not as fat cylinders.
-              </p>
+              <div style={{ ...card, textAlign: "center", padding: "26px 18px", color: "var(--muted)", borderStyle: "dashed" }}>
+                <div style={{ fontFamily: "var(--display)", fontSize: 18, color: "var(--ink)", marginBottom: 4 }}>No pots yet</div>
+                Scan your first piece. Each pot keeps its real top-down shape, so figure-8s and slab boxes pack as themselves.
+              </div>
             ) : (
-              pots.map((p, i) => (
-                <div key={p.id} style={{ ...card, display: "flex", gap: 12, alignItems: "center", padding: "12px 16px" }}>
-                  {p.photo ? (
-                    <img src={p.photo} alt="" style={{ width: 46, height: 46, objectFit: "cover", borderRadius: 10, border: "1.5px solid var(--line)", flexShrink: 0 }} />
-                  ) : (
-                    <FootprintThumb fp={p.footprint} color={p.color} />
-                  )}
-                  <div style={{ fontFamily: "var(--display)", fontSize: 17, fontWeight: 700, flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {p.name || `#${i + 1}`}
-                    {p.firings.length > 0 && <span style={{ fontSize: 11, color: "var(--muted)", fontFamily: "var(--body)", fontWeight: 400 }}> · 🔥{p.firings.length}</span>}
-                  </div>
-                  <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-                    <button onClick={() => setInfoId(p.id)} style={{ ...btnGhost, padding: "7px 12px" }}>ℹ info</button>
-                    <button onClick={() => duplicatePot(p, i)} style={{ ...btnGhost, padding: "7px 12px", color: "var(--glaze)", borderColor: "var(--glaze)" }} title="Duplicate — for mass-produced pieces">⧉</button>
-                    <button onClick={() => removePot(p.id)} style={{ ...btnGhost, padding: "7px 12px", color: "var(--clay)", borderColor: "var(--clay)" }}>✕</button>
-                  </div>
+              <>
+                <div style={{ fontSize: 12, color: "var(--muted)", letterSpacing: "0.06em", textTransform: "uppercase", marginTop: 4 }}>
+                  {plural(pots.length, "pot")}{groups.length !== pots.length ? ` · ${plural(groups.length, "design")}` : ""}
                 </div>
-              ))
+                {groups.map((g) => {
+                  const p = g.rep, n = g.members.length;
+                  return (
+                    <div key={g.groupId} style={{ ...card, display: "flex", gap: 12, alignItems: "center", padding: 0, overflow: "hidden" }}>
+                      {/* the whole left side opens the pot's details */}
+                      <button onClick={() => setInfoGroup(g.groupId)} aria-label={`${g.base} details`}
+                        style={{ flex: 1, minWidth: 0, display: "flex", gap: 12, alignItems: "center", padding: "12px 0 12px 14px", background: "none", border: "none", cursor: "pointer", textAlign: "left", fontFamily: "inherit", color: "var(--ink)" }}>
+                        <span style={{ position: "relative", flexShrink: 0 }}>
+                          {p.photo
+                            ? <img src={p.photo} alt="" style={{ width: 46, height: 46, objectFit: "cover", borderRadius: 10, border: `2.5px solid ${p.color}`, display: "block" }} />
+                            : <FootprintThumb fp={p.footprint} color={p.color} />}
+                        </span>
+                        <span style={{ minWidth: 0 }}>
+                          <span style={{ display: "block", fontFamily: "var(--display)", fontSize: 17, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {g.base}{n > 1 && <span style={{ color: "var(--muted)", fontWeight: 500 }}> × {n}</span>}
+                          </span>
+                          <span style={{ display: "block", fontSize: 12.5, color: "var(--muted)", fontVariantNumeric: "tabular-nums" }}>
+                            {sizeLine(p)}{p.firings.length > 0 && ` · fired ${plural(p.firings.length, "time")}`}
+                          </span>
+                        </span>
+                      </button>
+                      {/* quantity stepper for repeat pieces */}
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, paddingRight: 12, flexShrink: 0 }}>
+                        {n > 1 && <button aria-label={`one fewer ${g.base}`} onClick={() => removeCopy(g)} style={stepBtn}>−</button>}
+                        <button aria-label={`one more ${g.base}`} onClick={() => addCopy(g)} style={{ ...stepBtn, borderColor: "var(--glaze)", color: "var(--glaze)" }}>+</button>
+                      </div>
+                    </div>
+                  );
+                })}
+                <div style={{ fontSize: 12, color: "var(--muted)", textAlign: "center" }}>Tap a pot for its details · + adds an identical piece</div>
+              </>
             )}
           </div>
         )}
@@ -1699,128 +2293,229 @@ export default function KilnLoadingPlanner() {
         {/* ============ KILN TAB ============ */}
         {tab === "kiln" && (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <p style={{ color: "var(--muted)", fontSize: 13.5, margin: "2px 0 4px" }}>
-              Interior dimensions shown (approximate for presets — verify against your manual, or add a custom kiln).
-            </p>
-            {allKilns.map((k) => (
-              <button key={k.id} onClick={() => setKilnId(k.id)} style={{
-                ...card, textAlign: "left", cursor: "pointer", fontFamily: "inherit",
-                borderColor: kilnId === k.id ? "var(--clay)" : "var(--line)",
-                borderWidth: kilnId === k.id ? 2.5 : 1.5,
-                background: kilnId === k.id ? "#FCF3E8" : "#fff",
-                display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10,
-              }}>
-                <div>
-                  <div style={{ fontFamily: "var(--display)", fontSize: 17, fontWeight: 700 }}>{k.name}</div>
-                  <div style={{ fontSize: 13, color: "var(--muted)" }}>
-                    {k.shape === "round" ? `⌀ ${cmIn(k.dia)}` : `${k.w}×${k.d} cm`} — height {cmIn(k.height)}
+            {kiln && !changingKiln ? (
+              /* the chosen kiln rarely changes: show it first, list only on request */
+              <div style={{ ...card, borderColor: "var(--clay)", borderWidth: 2, background: "#FCF3E8" }}>
+                <div style={{ fontSize: 12, color: "var(--muted)", letterSpacing: "0.06em", textTransform: "uppercase" }}>Your kiln</div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap", marginTop: 4 }}>
+                  <div>
+                    <div style={{ fontFamily: "var(--display)", fontSize: 21, fontWeight: 700 }}>{kiln.name}</div>
+                    <div style={{ fontSize: 13, color: "var(--muted)" }}>
+                      {kiln.shape === "round" ? `⌀ ${cmIn(kiln.dia)}` : `${kiln.w} × ${kiln.d} cm`} · height {cmIn(kiln.height)}
+                    </div>
                   </div>
-                </div>
-                {kilnId === k.id && <span style={{ color: "var(--clay)", fontWeight: 800, fontSize: 20 }}>✓</span>}
-              </button>
-            ))}
-
-            {!addingKiln ? (
-              <button style={btnGhost} onClick={() => setAddingKiln(true)}>+ Add my kiln model</button>
-            ) : (
-              <div style={{ ...card, background: "#FCF3E8" }}>
-                <div style={{ fontFamily: "var(--display)", fontSize: 17, marginBottom: 10 }}>Custom kiln (interior dimensions)</div>
-                <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
-                  <Txt label="Model name" value={newKiln.name} placeholder="e.g. My Cromartie" onChange={(v) => setNewKiln({ ...newKiln, name: v })} />
-                  <label style={labelStyle}>
-                    Chamber shape
-                    <select value={newKiln.shape} onChange={(e) => setNewKiln({ ...newKiln, shape: e.target.value })} style={{ ...inputStyle, padding: "9px 10px", fontSize: 14 }}>
-                      <option value="round">Round / octagonal (top loader)</option>
-                      <option value="rect">Rectangular (front loader)</option>
-                    </select>
-                  </label>
-                  {newKiln.shape === "round"
-                    ? <Num label="Interior Ø" value={newKiln.dia} onChange={(v) => setNewKiln({ ...newKiln, dia: v })} />
-                    : (<><Num label="Width" value={newKiln.w} onChange={(v) => setNewKiln({ ...newKiln, w: v })} />
-                        <Num label="Depth" value={newKiln.d} onChange={(v) => setNewKiln({ ...newKiln, d: v })} /></>)}
-                  <Num label="Interior height" value={newKiln.height} onChange={(v) => setNewKiln({ ...newKiln, height: v })} />
-                  <button style={btnPrimary} onClick={() => {
-                    const id = "custom" + Date.now();
-                    setCustomKilns((c) => [...c, { ...newKiln, id, name: newKiln.name || "My kiln" }]);
-                    setKilnId(id); setAddingKiln(false);
-                  }}>Save kiln</button>
+                  <button style={btnGhost} onClick={() => setChangingKiln(true)}>Change</button>
                 </div>
               </div>
+            ) : (
+              <>
+                <p style={{ color: "var(--muted)", fontSize: 13.5, margin: "2px 0 0" }}>
+                  Pick your kiln. Interior sizes for the listed models are approximate; check your manual or add your own.
+                </p>
+                {allKilns.map((k) => (
+                  <button key={k.id} onClick={() => { setKilnId(k.id); setChangingKiln(false); }} style={{
+                    ...card, textAlign: "left", cursor: "pointer", fontFamily: "inherit",
+                    borderColor: kilnId === k.id ? "var(--clay)" : "var(--line)",
+                    borderWidth: kilnId === k.id ? 2.5 : 1.5,
+                    background: kilnId === k.id ? "#FCF3E8" : "#fff",
+                    display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, color: "var(--ink)",
+                  }}>
+                    <div>
+                      <div style={{ fontFamily: "var(--display)", fontSize: 17, fontWeight: 700 }}>{k.name}</div>
+                      <div style={{ fontSize: 13, color: "var(--muted)" }}>
+                        {k.shape === "round" ? `⌀ ${cmIn(k.dia)}` : `${k.w} × ${k.d} cm`} · height {cmIn(k.height)}
+                      </div>
+                    </div>
+                    {kilnId === k.id && <span style={{ color: "var(--clay)", fontWeight: 800, fontSize: 20 }}>✓</span>}
+                  </button>
+                ))}
+
+                {!addingKiln ? (
+                  <button style={btnGhost} onClick={() => setAddingKiln(true)}>+ Add my kiln model</button>
+                ) : (
+                  <div style={{ ...card, background: "#FCF3E8" }}>
+                    <div style={{ fontFamily: "var(--display)", fontSize: 17, marginBottom: 10 }}>Custom kiln (interior dimensions)</div>
+                    <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
+                      <Txt label="Model name" value={newKiln.name} placeholder="e.g. My Cromartie" onChange={(v) => setNewKiln({ ...newKiln, name: v })} />
+                      <label style={labelStyle}>
+                        Chamber shape
+                        <select value={newKiln.shape} onChange={(e) => setNewKiln({ ...newKiln, shape: e.target.value })} style={{ ...inputStyle, padding: "9px 10px", fontSize: 14 }}>
+                          <option value="round">Round / octagonal (top loader)</option>
+                          <option value="rect">Rectangular (front loader)</option>
+                        </select>
+                      </label>
+                      {newKiln.shape === "round"
+                        ? <Num label="Interior Ø" value={newKiln.dia} onChange={(v) => setNewKiln({ ...newKiln, dia: v })} />
+                        : (<><Num label="Width" value={newKiln.w} onChange={(v) => setNewKiln({ ...newKiln, w: v })} />
+                            <Num label="Depth" value={newKiln.d} onChange={(v) => setNewKiln({ ...newKiln, d: v })} /></>)}
+                      <Num label="Interior height" value={newKiln.height} onChange={(v) => setNewKiln({ ...newKiln, height: v })} />
+                      <button style={btnPrimary} onClick={() => {
+                        const id = "custom" + Date.now();
+                        setCustomKilns((c) => [...c, { ...newKiln, id, name: newKiln.name || "My kiln" }]);
+                        setKilnId(id); setAddingKiln(false); setChangingKiln(false);
+                      }}>Save kiln</button>
+                    </div>
+                  </div>
+                )}
+              </>
             )}
+
+            {/* kiln furniture belongs with the kiln, not the pots */}
+            <div style={{ fontSize: 12, color: "var(--muted)", letterSpacing: "0.06em", textTransform: "uppercase", marginTop: 8 }}>Kiln furniture</div>
+            <button onClick={() => setHalfShelves(!halfShelves)} aria-pressed={halfShelves} style={{
+              ...card, cursor: "pointer", fontFamily: "inherit", textAlign: "left", color: "var(--ink)",
+              display: "flex", alignItems: "center", gap: 12,
+              borderColor: halfShelves ? "var(--glaze)" : "var(--line)", borderWidth: halfShelves ? 2 : 1.5,
+              background: halfShelves ? "#F0F5F3" : "#fff",
+            }}>
+              <Toggle on={halfShelves} />
+              <div>
+                <div style={{ fontWeight: 700, fontSize: 15 }}>I have half shelves</div>
+                <div style={{ fontSize: 12.5, color: "var(--muted)", lineHeight: 1.5 }}>
+                  Lets one half of a shelf hold tall pots while the other half stacks two tiers of short pots.
+                </div>
+              </div>
+            </button>
           </div>
         )}
 
         {/* ============ PLAN TAB ============ */}
         {tab === "plan" && (
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-            <div style={{ ...card, display: "flex", gap: 16, flexWrap: "wrap", alignItems: "flex-end" }}>
-              <Num label="Gap between pots" value={gap} onChange={setGap} step={0.5} min={0} />
-              <Num label="Headroom above pots" value={headroom} onChange={setHeadroom} step={0.5} min={0} />
-              <div style={{ fontSize: 12, color: "var(--muted)", maxWidth: 240 }}>
-                Fixed rules: 4 posts per supporting shelf (1″×1″, in the same four spots on every layer, stacked directly above the bottom risers) · shelves 1″ thick · every pot ≥ 1″ from the kiln wall · bottom layer reserves a 4–5″ band for tall pots.
+            {!kiln && (
+              <div style={{ ...card, textAlign: "center", color: "var(--muted)" }}>
+                Choose a kiln first. <button onClick={() => setTab("kiln")} style={{ background: "none", border: "none", color: "var(--glaze)", fontWeight: 700, cursor: "pointer", fontFamily: "inherit", fontSize: "inherit" }}>Go to Kiln →</button>
               </div>
-            </div>
-
-            {!kiln && <p style={{ color: "var(--muted)", textAlign: "center" }}>Choose a kiln first (Kiln tab).</p>}
-            {kiln && pots.length === 0 && <p style={{ color: "var(--muted)", textAlign: "center" }}>Add some pots first (Pots tab).</p>}
+            )}
+            {kiln && pots.length === 0 && (
+              <div style={{ ...card, textAlign: "center", color: "var(--muted)" }}>
+                Add some pots first. <button onClick={() => setTab("pots")} style={{ background: "none", border: "none", color: "var(--glaze)", fontWeight: 700, cursor: "pointer", fontFamily: "inherit", fontSize: "inherit" }}>Go to Pots →</button>
+              </div>
+            )}
 
             {result && (
               <>
+                {/* what didn't fit: the one result that needs action, so it stands apart */}
+                {leftOut.length > 0 && (
+                  <div role="alert" style={{ ...card, background: "var(--warn-bg)", borderColor: "var(--clay)", borderWidth: 2 }}>
+                    <div style={{ fontFamily: "var(--display)", fontSize: 18, fontWeight: 700, color: "var(--clay)" }}>
+                      {plural(leftOut.length, "pot")} won't fit in this firing
+                    </div>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6, margin: "8px 0" }}>
+                      {leftOut.map((p) => (
+                        <span key={p.id} style={{ background: "#fff", border: `2px solid ${p.color}`, borderRadius: 16, padding: "3px 10px", fontSize: 13, fontWeight: 700 }}>{p.label}</span>
+                      ))}
+                    </div>
+                    <div style={{ fontSize: 13, color: "var(--ink)", lineHeight: 1.5 }}>
+                      {result.unplaceable.length > 0 && <>{plural(result.unplaceable.length, "piece is", "pieces are")} too large for this kiln. </>}
+                      {result.overflow.length > 0 && <>{result.unplaceable.length > 0 ? "The others need" : leftOut.length === 1 ? "It needs" : "They need"} a second firing{!halfShelves ? ", or try half shelves on the Kiln tab" : ""}.</>}
+                    </div>
+                  </div>
+                )}
+
+                {/* summary + loading progress */}
                 <div style={{ ...card, background: "var(--ink)", color: "var(--bisque)", display: "flex", gap: 20, flexWrap: "wrap", alignItems: "center" }}>
                   <StackSVG result={result} kiln={kiln} />
                   <div style={{ flex: 1, minWidth: 190 }}>
                     <div style={{ fontFamily: "var(--display)", fontSize: 22, fontWeight: 700 }}>{kiln.name}</div>
-                    <div style={{ fontSize: 14, opacity: 0.9, lineHeight: 1.7 }}>
-                      <b>{result.layers.length}</b> shelf layer{result.layers.length !== 1 && "s"}
-                      {result.layers.some((l) => l.kind === "split") && <> (incl. {result.layers.filter((l) => l.kind === "split").length} split)</>} ·{" "}
-                      <b>{result.layers.reduce((n, l) => n + layerAllPots(l).length, 0)}</b> of {pots.length} pots placed<br />
-                      Height used: <b>{result.usedHeight.toFixed(1)}</b> / {kiln.height} cm ({Math.min(100, (result.usedHeight / kiln.height) * 100).toFixed(0)}%)
+                    <div style={{ fontSize: 14, opacity: 0.9, lineHeight: 1.7, fontVariantNumeric: "tabular-nums" }}>
+                      <b>{placedCount}</b> of {plural(pots.length, "pot")} placed on <b>{plural(result.layers.length, "shelf", "shelves")}</b>
+                      {result.layers.some((l) => l.kind === "split") && <> ({result.layers.filter((l) => l.kind === "split").length} split)</>}<br />
+                      Height used: <b>{result.usedHeight.toFixed(1)}</b> of {kiln.height} cm
                     </div>
-                    {(result.overflow.length > 0 || result.unplaceable.length > 0) && (
-                      <div style={{ marginTop: 8, background: "rgba(224,122,63,0.2)", border: "1px solid var(--ember)", borderRadius: 10, padding: "8px 10px", fontSize: 13 }}>
-                        {result.overflow.length > 0 && <div>⚠ {result.overflow.reduce((n, l) => n + layerAllPots(l).length, 0)} pot(s) don't fit in the remaining height — second firing needed: {result.overflow.flatMap((l) => layerAllPots(l).map((p) => p.label)).join(", ")}</div>}
-                        {result.unplaceable.length > 0 && <div>⚠ Too large for this kiln: {result.unplaceable.map((p) => p.label).join(", ")}</div>}
+                    {/* goal gradient: progress through the loading steps */}
+                    <div style={{ marginTop: 10 }}>
+                      <div style={{ fontSize: 12.5, opacity: 0.85, marginBottom: 5 }}>
+                        {allLoaded ? "All shelves loaded" : `Loading: ${loaded.size} of ${plural(result.layers.length, "shelf", "shelves")} done`}
                       </div>
-                    )}
+                      <div style={{ height: 8, borderRadius: 4, background: "rgba(246,239,230,0.2)", overflow: "hidden" }}>
+                        <div style={{ height: "100%", width: `${(loaded.size / result.layers.length) * 100}%`, background: "var(--ember)", transition: "width 0.3s" }} />
+                      </div>
+                    </div>
                   </div>
                 </div>
 
-                {result.layers.map((layer, i) => {
+                {/* shelves as loading steps, bottom first */}
+                {result.layers.map((planned, i) => {
+                  const last = i === result.layers.length - 1;
+                  const layer = last && planned.hasPostsAbove ? { ...planned, posts: [], halfPosts: planned.halfPosts, hasPostsAbove: false } : planned;
                   const all = layerAllPots(layer);
                   const potArea = all.reduce((a, p) => a + fpArea(p.footprint), 0);
+                  const isDone = loaded.has(i);
+                  const where = i === 0 ? (last ? "Only shelf" : "Bottom shelf") : last ? "Top shelf" : `Shelf ${i + 1}`;
+                  const toggle = () => setLoaded((s) => { const n = new Set(s); n.has(i) ? n.delete(i) : n.add(i); return n; });
                   return (
-                    <div key={i} style={card}>
-                      <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
-                        <div style={{ fontFamily: "var(--display)", fontSize: 19, fontWeight: 700 }}>
-                          Shelf {i + 1} {layer.kind === "split" && <span style={{ fontSize: 12, background: "var(--glaze)", color: "#fff", borderRadius: 8, padding: "2px 8px", verticalAlign: "middle", fontFamily: "var(--body)" }}>SPLIT</span>}{layer.isBottom && <span style={{ fontSize: 12, background: "var(--clay)", color: "#fff", borderRadius: 8, padding: "2px 8px", verticalAlign: "middle", fontFamily: "var(--body)", marginLeft: 4 }}>BOTTOM · ≥4″ band</span>}{" "}
-                          <span style={{ fontSize: 13, color: "var(--muted)", fontFamily: "var(--body)", fontWeight: 400 }}>(bottom{i === result.layers.length - 1 ? " → top" : ""})</span>
+                    <div key={i} style={{ ...card, borderColor: isDone ? "var(--glaze)" : "var(--line)", background: isDone ? "#F0F5F3" : "#fff" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 12, color: "var(--muted)", letterSpacing: "0.06em", textTransform: "uppercase" }}>Step {i + 1} of {result.layers.length}</div>
+                          <div style={{ fontFamily: "var(--display)", fontSize: 19, fontWeight: 700 }}>
+                            {where}
+                            {layer.kind === "split" && <span style={{ fontSize: 11, background: "var(--glaze)", color: "#fff", borderRadius: 8, padding: "2px 7px", verticalAlign: "middle", fontFamily: "var(--body)", marginLeft: 6 }}>SPLIT</span>}
+                          </div>
+                          <div style={{ fontSize: 12.5, color: "var(--muted)", marginTop: 2 }}>
+                            {layer.kind === "split"
+                              ? <>{plural(all.length, "pot")}: {layer.tall.pots.length} tall, {layer.tier1.pots.length} below and {layer.tier2.pots.length} on the ½ shelf</>
+                              : <>{plural(all.length, "pot")} · tallest {layer.tallest} cm · {((potArea / shelfArea) * 100).toFixed(0)}% of the shelf</>}
+                          </div>
                         </div>
-                        <div style={{ fontSize: 12.5, color: "var(--muted)", textAlign: "right" }}>
-                          {layer.kind === "split"
-                            ? <>{all.length} pots · tall side {layer.tall.pots.length} · lower tier {layer.tier1.pots.length} (dashed) + upper tier {layer.tier2.pots.length} on ½ shelf<br /></>
-                            : <>{all.length} pots · tallest {layer.tallest} cm · shelf area used {((potArea / shelfArea) * 100).toFixed(0)}%<br /></>}
-                          {layer.hasPostsAbove ? `posts on this shelf: stack to ${(layer.band ?? layer.tallest + result.headroom).toFixed(1)} cm, same 4 spots as below` : "top layer — no posts needed"}
-                        </div>
+                        <button onClick={toggle} aria-pressed={isDone} style={{
+                          ...btnGhost, flexShrink: 0, minHeight: 40, fontWeight: 700,
+                          ...(isDone ? { background: "var(--glaze)", color: "#fff", borderColor: "var(--glaze)" } : {}),
+                        }}>{isDone ? "✓ Loaded" : "Mark loaded"}</button>
                       </div>
-                      <div style={{ display: "flex", justifyContent: "center" }}>
-                        <ShelfSVG layer={layer} kiln={kiln} index={i} />
-                      </div>
+                      {!isDone && (
+                        <>
+                          <div style={{ display: "flex", justifyContent: "center", marginTop: 8 }}>
+                            <ShelfSVG layer={layer} kiln={kiln} index={i} />
+                          </div>
+                          <div style={{ fontSize: 12.5, color: "var(--muted)", textAlign: "center" }}>
+                            {layer.isBottom && "Sits on 1″ risers, with at least 4″ of room for tall pots. "}
+                            {layer.hasPostsAbove ? `Posts: stack to ${(layer.band ?? layer.tallest + result.headroom).toFixed(1)} cm, in the same four spots as below.` : "Nothing above this shelf, so no posts needed."}
+                          </div>
+                        </>
+                      )}
                     </div>
                   );
                 })}
 
-                <p style={{ fontSize: 12, color: "var(--muted)", textAlign: "center", lineHeight: 1.6 }}>
-                  ▪ black squares = full-height 1″×1″ posts{halfShelves && <> · <span style={{ color: "var(--glaze)" }}>▪ teal squares = ½-shelf posts</span></>} · every piece keeps ≥ {gap} cm from everything.<br />
-                  {halfShelves && "On split shelves: dashed pots = lower tier (load first), solid pots in the shaded zone sit on the ½ shelf. "}
-                  Rotations are chosen automatically — check each piece's angle against the drawing when loading.
+                {allLoaded && (
+                  <div style={{ ...card, borderColor: "var(--glaze)", textAlign: "center" }}>
+                    <div style={{ fontFamily: "var(--display)", fontSize: 18, fontWeight: 700 }}>Kiln loaded 🎉</div>
+                    <div style={{ fontSize: 13, color: "var(--muted)" }}>Log the firing below to add today's date to every pot's history.</div>
+                  </div>
+                )}
+
+                <p style={{ fontSize: 12, color: "var(--muted)", textAlign: "center", lineHeight: 1.6, margin: 0 }}>
+                  ▪ black squares are 1″ × 1″ posts{halfShelves && <> · <span style={{ color: "var(--glaze)" }}>▪ teal squares hold the ½ shelf</span></>}
+                  {halfShelves && <><br />Split shelves: load the dashed pots first, then the ½ shelf and the pots on it.</>}
+                  <br />Turn each piece to match the drawing.
                 </p>
+
+                {/* rarely changed, so tucked below the result */}
+                <details style={card}>
+                  <summary style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    {sectionTitle("Loading rules")}
+                    <span style={{ fontSize: 12.5, color: "var(--muted)" }}>gap {gap} cm · headroom {headroom} cm ▾</span>
+                  </summary>
+                  <div style={{ display: "flex", gap: 16, flexWrap: "wrap", alignItems: "flex-end", marginTop: 12 }}>
+                    <Num label="Gap between pots" value={gap} onChange={setGap} step={0.1} min={0} />
+                    <Num label="Headroom above pots" value={headroom} onChange={setHeadroom} step={0.5} min={0} />
+                  </div>
+                  <ul style={{ fontSize: 12.5, color: "var(--muted)", margin: "12px 0 0", paddingLeft: 18, lineHeight: 1.6 }}>
+                    <li>Pots stay at least 1″ from the kiln wall</li>
+                    <li>Four 1″ posts per shelf, in the same spots on every level</li>
+                    <li>Shelves are 1″ thick; the bottom one sits on 1″ risers</li>
+                    <li>The bottom shelf keeps at least 4″ of room and prefers tall pots</li>
+                  </ul>
+                </details>
 
                 {firingLog.length > 0 && (
                   <div style={card}>
-                    <div style={{ fontFamily: "var(--display)", fontSize: 17, marginBottom: 8 }}>Firing log</div>
+                    {sectionTitle("Firing log")}
                     {firingLog.map((f, i) => (
                       <div key={i} style={{ fontSize: 13.5, padding: "6px 0", borderBottom: i < firingLog.length - 1 ? "1px solid var(--line)" : "none" }}>
-                        🔥 <b>{f.date}</b> — {f.kiln}, {f.count} pots (dates added to each pot's info)
+                        🔥 <b>{f.date}</b> · {f.kiln} · {plural(f.count, "pot")}
                       </div>
                     ))}
                   </div>
@@ -1833,19 +2528,40 @@ export default function KilnLoadingPlanner() {
 
       {/* floating action bar */}
       {fab && (
-        <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, display: "flex", justifyContent: "center", padding: "24px 16px 18px", pointerEvents: "none", background: "linear-gradient(transparent, rgba(246,239,230,0.96) 60%)", zIndex: 40 }}>
+        <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, display: "flex", justifyContent: "center", padding: "24px 16px calc(18px + env(safe-area-inset-bottom, 0px))", pointerEvents: "none", background: "linear-gradient(transparent, rgba(246,239,230,0.96) 45%)", zIndex: 40 }}>
           <div style={{ pointerEvents: "auto" }}>{fab}</div>
         </div>
       )}
 
-      {scanOpen && <ScanModal onClose={() => setScanOpen(false)} onSave={(pot) => addPot(pot)} />}
-      {infoPot && (
+      {/* toast with undo: mistakes are cheap to reverse */}
+      {toast && (
+        <div role="status" style={{ position: "fixed", left: "50%", transform: "translateX(-50%)", bottom: "calc(92px + env(safe-area-inset-bottom, 0px))", zIndex: 70,
+          display: "flex", alignItems: "center", gap: 14, background: "var(--ink)", color: "var(--bisque)", borderRadius: 12, padding: "10px 14px",
+          boxShadow: "0 8px 24px rgba(43,34,28,0.35)", fontSize: 14, maxWidth: "calc(100% - 32px)" }}>
+          <span>{toast.text}</span>
+          {toast.action && (
+            <button onClick={() => { toast.onAction(); setToast(null); }} style={{ background: "none", border: "none", color: "var(--ember)", fontWeight: 700, cursor: "pointer", fontFamily: "inherit", fontSize: 14, padding: "4px 2px" }}>
+              {toast.action}
+            </button>
+          )}
+        </div>
+      )}
+
+      {scanOpen && <ScanModal
+        onClose={() => { setScanOpen(false); setPendingPhoto(null); }}
+        onSave={(pot) => { addPot(pot); setLastHeight(pot.h); }}
+        onDiscard={(draft) => showToast("Unsaved pot discarded", "Keep it", () => { addPot(draft); setLastHeight(draft.h); })}
+        potCount={pots.length} lastHeight={lastHeight}
+        lastScale={lastScale} onScale={setLastScale} batchMode={batchMode} onBatchMode={setBatchMode} initialPhoto={pendingPhoto}
+        sizeLock={sizeLock} onSizeLock={setSizeLock} />}
+      {infoG && (
         <InfoModal
-          pot={infoPot}
-          label={`#${infoIdx + 1}`}
-          onChange={(patch) => updatePot(infoPot.id, patch)}
-          onClose={() => setInfoId(null)}
-          onRemove={() => removePot(infoPot.id)}
+          pot={infoG.rep}
+          count={infoG.members.length}
+          label={infoG.base}
+          onChange={(patch) => updateGroup(infoG.groupId, patch)}
+          onClose={() => setInfoGroup(null)}
+          onRemove={() => removeGroup(infoG)}
         />
       )}
     </div>
