@@ -995,7 +995,53 @@ function maskToContour(mask, w, h, seed) {
     cx += dirs[nd][0]; cy += dirs[nd][1]; dir = nd;
   }
   if (pts.length < 8) return null;
-  return { pts: rdp(pts, 0.8), area };
+  let filled = 0;
+  for (let i = 0; i < N; i++) filled += comp[i];
+  return { pts: rdp(pts, 0.8), area: filled, raw: pts, fill: comp };
+}
+
+// Edge strength per pixel (largest colour-channel Sobel gradient). A real pot
+// has a crisp edge against the table; an outline that spills into the table
+// runs through soft wood grain, so its edge is weak.
+function edgeMap(data, w, h) {
+  const E = new Float32Array(w * h);
+  for (let y = 1; y < h - 1; y++)
+    for (let x = 1; x < w - 1; x++) {
+      let best = 0;
+      for (let c = 0; c < 3; c++) {
+        const at = (dx, dy) => data[4 * ((y + dy) * w + x + dx) + c];
+        const gx = at(1, -1) + 2 * at(1, 0) + at(1, 1) - at(-1, -1) - 2 * at(-1, 0) - at(-1, 1);
+        const gy = at(-1, 1) + 2 * at(0, 1) + at(1, 1) - at(-1, -1) - 2 * at(0, -1) - at(1, -1);
+        const m = gx * gx + gy * gy;
+        if (m > best) best = m;
+      }
+      E[y * w + x] = Math.sqrt(best);
+    }
+  return E;
+}
+
+const percentile = (arr, q) => { const a = Array.from(arr).sort((u, v) => u - v); return a.length ? a[Math.min(a.length - 1, Math.floor(q * a.length))] : 0; };
+
+// How pot-like a candidate region is: size, border contact, convexity and edge strength.
+function scoreRegion(region, w, h, edges, edgeRef) {
+  const areaFrac = region.area / (w * h);
+  let border = 0;
+  const strengths = [];
+  for (const p of region.raw) {
+    if (p.x < 3 || p.y < 3 || p.x > w - 3 || p.y > h - 3) border++;
+    let m = 0;
+    const px = Math.floor(p.x), py = Math.floor(p.y);
+    for (let dy = -2; dy <= 2; dy++)
+      for (let dx = -2; dx <= 2; dx++) {
+        const x = px + dx, y = py + dy;
+        if (x >= 0 && y >= 0 && x < w && y < h && edges[y * w + x] > m) m = edges[y * w + x];
+      }
+    strengths.push(m);
+  }
+  const solidity = polyAreaAbs(region.pts) / Math.max(1, polyAreaAbs(convexHull(region.pts)));
+  const contrast = percentile(strengths, 0.3) / Math.max(1, edgeRef); // most of the outline must be a real edge
+  const plausible = areaFrac >= 0.01 && areaFrac <= 0.6 && border / region.raw.length < 0.03 && solidity >= 0.8;
+  return { areaFrac, solidity, contrast, plausible };
 }
 
 /**
@@ -1003,7 +1049,7 @@ function maskToContour(mask, w, h, seed) {
  * roi: { point: {x, y} } or { scribble: [{x, y}, ...] }, normalised 0-1.
  * Returns { stroke: [{x, y}] in the photo's own pixels, ms } or throws.
  */
-async function aiOutline(photoDataUrl, photoW, photoH, roi) {
+async function aiOutline(photoDataUrl, photoW, photoH, roi, { search = true, onProgress } = {}) {
   const seg = await getSegmenter();
   const img = new Image();
   img.src = photoDataUrl;
@@ -1014,21 +1060,69 @@ async function aiOutline(photoDataUrl, photoW, photoH, roi) {
   canvas.width = w; canvas.height = h;
   canvas.getContext("2d").drawImage(img, 0, 0, w, h);
   const t0 = performance.now();
-  let conf = null, mw = w, mh = h;
-  const region = roi.scribble ? { scribble: roi.scribble } : { keypoint: roi.point };
-  seg.segment(canvas, region, (result) => {
-    const m = result.confidenceMasks && result.confidenceMasks[0];
-    if (m) { conf = m.getAsFloat32Array().slice(); mw = m.width; mh = m.height; }
-  });
-  const ms = Math.round(performance.now() - t0);
-  if (!conf) throw new Error("no mask");
-  const bin = new Uint8Array(mw * mh);
-  for (let i = 0; i < bin.length; i++) bin[i] = conf[i] > 0.5 ? 1 : 0;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  const edges = edgeMap(ctx.getImageData(0, 0, w, h).data, w, h);
+  const edgeRef = percentile(edges.filter((_, i) => i % 7 === 0), 0.5) || 1; // typical texture level of this photo
+
+  const runAt = (pt) => {
+    let conf = null, mw = w, mh = h;
+    seg.segment(canvas, roi.scribble && pt === roi.point ? { scribble: roi.scribble } : { keypoint: pt }, (result) => {
+      const m = result.confidenceMasks && result.confidenceMasks[0];
+      if (m) { conf = m.getAsFloat32Array().slice(); mw = m.width; mh = m.height; }
+    });
+    if (!conf) return null;
+    const bin = new Uint8Array(mw * mh);
+    for (let i = 0; i < bin.length; i++) bin[i] = conf[i] > 0.5 ? 1 : 0;
+    const region = maskToContour(bin, mw, mh, pt);
+    if (!region) return null;
+    return { region, mw, mh, ...scoreRegion(region, mw, mh, edges, edgeRef) };
+  };
+
+  // From above, the middle of a cup or bowl is its inside, so one point can pick
+  // the contents or the inner floor; a point on the rim can spill into the table.
+  // Try the point plus a ring of points around it, then keep the most pot-like result.
   const seed = roi.point || roi.scribble[Math.floor(roi.scribble.length / 2)];
-  const out = maskToContour(bin, mw, mh, seed);
-  if (!out) throw new Error("no object found");
-  const fx = photoW / mw, fy = photoH / mh;
-  return { stroke: out.pts.map((p) => ({ x: p.x * fx, y: p.y * fy })), ms, areaFrac: out.area / (mw * mh) };
+  const cands = [];
+  const first = runAt(seed);
+  if (first) cands.push(first);
+  if (search) {
+    const minSide = Math.min(w, h);
+    const r0 = first && first.plausible ? Math.sqrt(first.region.area / Math.PI) : 0.12 * minSide;
+    for (const k of [0.6, 1.35]) {
+      for (const deg of [45, 135, 225, 315]) {
+        const a = (deg * Math.PI) / 180;
+        const pt = { x: seed.x + (k * r0 * Math.cos(a)) / w, y: seed.y + (k * r0 * Math.sin(a)) / h };
+        if (pt.x <= 0.02 || pt.y <= 0.02 || pt.x >= 0.98 || pt.y >= 0.98) continue;
+        const c = runAt(pt);
+        if (c) cands.push(c);
+        onProgress?.(cands.length);
+        await new Promise((r) => setTimeout(r, 0)); // keep the screen responsive between runs
+      }
+    }
+  }
+  const ms = Math.round(performance.now() - t0);
+  const good = cands.filter((c) => c.plausible);
+  if (!good.length) throw new Error("no object found");
+  // Start from the crispest outline. Step out to a larger one only if it is much
+  // bigger, contains it, and still has a real edge: the whole cup beats its
+  // contents, while "pot plus its shadow" (barely bigger) and a spill into the
+  // wood (weak edge) lose.
+  let pick = good.reduce((a, b) => (b.contrast > a.contrast ? b : a));
+  const bestContrast = pick.contrast;
+  const contains = (outer, inner) => {
+    if (outer.mw !== inner.mw || outer.mh !== inner.mh) return 0;
+    let both = 0;
+    for (let i = 0; i < inner.region.fill.length; i++) if (inner.region.fill[i] && outer.region.fill[i]) both++;
+    return both / Math.max(1, inner.region.area);
+  };
+  for (const c of [...good].sort((a, b) => a.areaFrac - b.areaFrac)) {
+    if (c.areaFrac >= 1.4 * pick.areaFrac && c.contrast >= 0.6 * bestContrast && contains(c, pick) >= 0.9) pick = c;
+  }
+  const fx = photoW / pick.mw, fy = photoH / pick.mh;
+  return {
+    stroke: pick.region.pts.map((p) => ({ x: p.x * fx, y: p.y * fy })), ms, areaFrac: pick.areaFrac,
+    tried: cands.length, debug: cands.map((c) => ({ a: +c.areaFrac.toFixed(3), s: +c.solidity.toFixed(2), c: +c.contrast.toFixed(2), ok: c.plausible })),
+  };
 }
 
 /* ---------------- Measure surface (image + line drag / freehand trace) ---------------- */
@@ -1124,6 +1218,7 @@ function ScanModal({ onClose, onSave, onDiscard, potCount = 0, lastHeight = null
   // AI outlining: null = loading, true = ready, false = unavailable here (colour + drawing still work)
   const [aiReady, setAiReady] = useState(null);
   const [aiBusy, setAiBusy] = useState(false);
+  const [aiStep, setAiStep] = useState(0); // spots checked so far, for the progress note
   const [aiNote, setAiNote] = useState(null);
   const [outlines, setOutlines] = useState({}); // alternative outlines by source: { colour, ai }
   const aiRun = useRef(0); // drops stale AI results when the user moves on
@@ -1223,10 +1318,10 @@ function ScanModal({ onClose, onSave, onDiscard, potCount = 0, lastHeight = null
      looks like the table rather than a pot is quietly dropped. */
   const runAi = async (dataUrl, info, point, { auto = false } = {}) => {
     const run = ++aiRun.current;
-    setAiBusy(true); setAiNote(null);
+    setAiBusy(true); setAiNote(null); setAiStep(0);
     await new Promise((r) => setTimeout(r, 30)); // let "Finding the pot…" paint first
     try {
-      const r = await aiOutline(dataUrl, info.w, info.h, { point });
+      const r = await aiOutline(dataUrl, info.w, info.h, { point }, { onProgress: (n) => run === aiRun.current && setAiStep(n) });
       if (run !== aiRun.current) return;
       if (auto && (r.areaFrac > 0.6 || r.areaFrac < 0.01)) return; // looks like the table, not a pot
       refine(r.stroke, "ai");
@@ -1562,7 +1657,7 @@ function ScanModal({ onClose, onSave, onDiscard, potCount = 0, lastHeight = null
         {stage === "trace" && photo && photoInfo && (
           <>
             {aiBusy
-              ? banner("✨ Finding the pot…", "The AI is outlining it on your phone.")
+              ? banner("✨ Finding the pot…", aiStep > 0 ? `Checking a few spots around it (${Math.min(aiStep, 9)} of 9)` : "The AI is outlining it on your phone.")
               : !ink
                 ? (aiReady === false
                     ? banner("Trace the pot", aiNote || "Draw around the widest outline in one stroke. Wobbles get tidied up.")
