@@ -2,15 +2,17 @@
 
 import { useState } from "react";
 import { FootprintShape } from "@/components/footprint/FootprintShape";
-import { POST_SIDE, WALL_CLEAR } from "@/lib/constants";
+import { regionPath } from "@/components/plan/regionPath";
+import { POST_SIDE } from "@/lib/constants";
+import { kilnGeom } from "@/lib/kilnGeometry";
 
 /* ---------------- Shelf + stack drawings ---------------- */
 
 // The 1" wall keep-out is drawn as a shaded band and each pot gets a halo of half the gap, so
 // the drawing shows which space is really usable: where halos meet, pots are at the minimum gap.
 export function ShelfSVG({ layer, kiln, index, gap = 0 }) {
-  const W = kiln.shape === "round" ? kiln.dia : kiln.w;
-  const D = kiln.shape === "round" ? kiln.dia : kiln.d;
+  const geom = kilnGeom(kiln);
+  const { W, D } = geom;
   const s = 300 / Math.max(W, D);
   const clipId = `lowerHalf${index}`;
   // names are hidden until a pot is tapped; tapping it again or the empty shelf hides it again
@@ -44,27 +46,17 @@ export function ShelfSVG({ layer, kiln, index, gap = 0 }) {
       onClick={() => setSelected(null)}>
       <defs>
         <clipPath id={clipId}><rect x={-6} y={(D / 2) * s} width={W * s + 12} height={(D / 2) * s + 6} /></clipPath>
+        <clipPath id={`${clipId}s`}><path d={regionPath(geom.shelf, s)} /></clipPath>
       </defs>
-      {kiln.shape === "round" ? (
-        <>
-          <circle cx={(W * s) / 2} cy={(D * s) / 2} r={(W * s) / 2} fill="#DCCBB2" stroke="var(--ink)" strokeWidth={2.5} />
-          <circle cx={(W * s) / 2} cy={(D * s) / 2} r={(W / 2 - WALL_CLEAR) * s} fill="#EFE4D3" stroke="#B9A588" strokeWidth={1} strokeDasharray="4 4" />
-        </>
-      ) : (
-        <>
-          <rect x={0} y={0} width={W * s} height={D * s} rx={6} fill="#DCCBB2" stroke="var(--ink)" strokeWidth={2.5} />
-          <rect x={WALL_CLEAR * s} y={WALL_CLEAR * s} width={(W - 2 * WALL_CLEAR) * s} height={(D - 2 * WALL_CLEAR) * s} fill="#EFE4D3" stroke="#B9A588" strokeWidth={1} strokeDasharray="4 4" />
-        </>
-      )}
+      {/* the kiln's real outline: wall, shelf, and (dashed) how far pots may go */}
+      <path d={regionPath(geom.chamber, s)} fill="#DCCBB2" stroke="var(--ink)" strokeWidth={2.5} strokeLinejoin="round" />
+      <path d={regionPath(geom.shelf, s)} fill="#E6D8C3" stroke="#B9A588" strokeWidth={1} strokeLinejoin="round" />
+      <path d={regionPath(geom.usable, s)} fill="#EFE4D3" stroke="#B9A588" strokeWidth={1} strokeDasharray="4 4" strokeLinejoin="round" />
       {layer.kind === "split" && (
         <>
-          {kiln.shape === "round" ? (
-            <circle cx={(W * s) / 2} cy={(D * s) / 2} r={(W * s) / 2} fill="var(--glaze)" opacity={0.13} clipPath={`url(#${clipId})`} />
-          ) : (
-            <rect x={0} y={(D / 2) * s} width={W * s} height={(D / 2) * s} fill="var(--glaze)" opacity={0.13} />
-          )}
-          <line x1={0} y1={(D / 2) * s} x2={W * s} y2={(D / 2) * s} stroke="var(--glaze)" strokeWidth={2} strokeDasharray="7 5" />
-          <text x={6} y={(D / 2) * s + 14} fill="var(--glaze)" fontSize={11} fontWeight={700} style={{ fontFamily: "var(--body)" }}>½ shelf — two tiers</text>
+          <path d={regionPath(geom.shelf, s)} fill="var(--glaze)" opacity={0.13} clipPath={`url(#${clipId})`} />
+          <line x1={0} y1={(D / 2) * s} x2={W * s} y2={(D / 2) * s} clipPath={`url(#${clipId}s)`} stroke="var(--glaze)" strokeWidth={2} strokeDasharray="7 5" />
+          <text x={(W / 2) * s} y={(D / 2) * s + 14} textAnchor="middle" fill="var(--glaze)" fontSize={11} fontWeight={700} style={{ fontFamily: "var(--body)" }}>½ shelf — two tiers</text>
         </>
       )}
       {layer.posts.map((p, i) => drawPost(p, i, false))}
