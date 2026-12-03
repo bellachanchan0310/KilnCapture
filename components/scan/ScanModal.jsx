@@ -6,7 +6,8 @@ import { MeasureSurface } from "@/components/scan/MeasureSurface";
 import { Num } from "@/components/ui/Num";
 import { btnGhost, btnPrimary, card, inputStyle, labelStyle } from "@/components/ui/styles";
 import { plural } from "@/lib/format";
-import { describeFp, fpLongSideCm, longSide } from "@/lib/geometry/footprint";
+import { haptic } from "@/lib/haptics";
+import { describeFp, fpLongSideCm, longSide, widestSpan } from "@/lib/geometry/footprint";
 import { recognizeShape } from "@/lib/geometry/shapeRecognition";
 import { aiOutline, getSegmenter } from "@/lib/vision/aiOutline";
 
@@ -177,6 +178,13 @@ export function ScanModal({ onClose, onSave, onDiscard, potCount = 0, lastHeight
   const chosenFp = useMemo(() => (chosen && scale ? chosen.toFp(scale) : null), [chosen, scale]);
   const norm = (pts) => pts.map((p) => ({ x: p.x / photoInfo.w, y: p.y / photoInfo.h }));
   const clearInk = () => { aiRun.current++; setAiBusy(false); setInk(null); setChoice(null); setOutlines({}); };
+  // the line to measure for "type its widest measurement": exactly the span the scale is set from
+  const measureLine = useMemo(() => {
+    if (!chosen || !photoInfo) return null;
+    const span = widestSpan(chosen.outline);
+    const n = (p) => ({ x: p.x / photoInfo.w, y: p.y / photoInfo.h });
+    return { a: n(span.a), b: n(span.b), ticks: span.ticks.map(([p, q]) => [n(p), n(q)]) };
+  }, [chosen, photoInfo]);
 
   const goSize = () => {
     // "same as last pot" carries on without asking (when the scale transfers to this photo)
@@ -328,10 +336,12 @@ export function ScanModal({ onClose, onSave, onDiscard, potCount = 0, lastHeight
                       ? `✨ Recognised: ${chosen.label(null)}`
                       : chosen.label(null),
                     aiNote || (ink.source === "ai"
-                      ? "Outlined by AI. Not right? Tap the pot again, or draw around it by hand."
-                      : "Wrong shape? Tap another option. To redraw, just draw on the photo again."))}
+                      ? "Outlined by AI. Not right? Double-tap the photo to redo it."
+                      : "Wrong shape? Tap another option. To redo the outline, double-tap the photo."))}
 
+            {/* once there is an outline the photo is locked: a stray tap or swipe can't lose it, a double-tap clears it */}
             <MeasureSurface img={photo} mode="trace" onTrace={onTraceDone} onTap={onTapPhoto} busy={aiBusy}
+              locked={!!ink} onDoubleTap={() => { clearInk(); setAiNote(null); haptic("medium"); }}
               overlay={ink && chosen ? { raw: choice === "raw" ? null : norm(ink.stroke), shape: norm(chosen.outline) } : null} />
 
             {/* which outline is in use, with a quiet way back to the other one */}
@@ -394,24 +404,18 @@ export function ScanModal({ onClose, onSave, onDiscard, potCount = 0, lastHeight
               <MeasureSurface img={photo} mode="line" onLine={onCardLine}
                 overlay={{ raw: null, shape: norm(chosen.outline) }} />
             ) : (
-              <div style={{ display: "flex", justifyContent: "center", padding: 8, background: "#fff", borderRadius: 14, border: "1.5px solid var(--line)" }}>
-                {chosenFp ? <ShapePreview fp={chosenFp} /> : (
-                  <svg width={170} height={170} viewBox="-85 -85 170 170">
-                    {(() => {
-                      const pts = chosen.outline, cx = pts.reduce((s, p) => s + p.x, 0) / pts.length, cy = pts.reduce((s, p) => s + p.y, 0) / pts.length;
-                      const s = 140 / longSide(pts);
-                      return <polygon points={pts.map((p) => `${(p.x - cx) * s},${(p.y - cy) * s}`).join(" ")} fill="var(--glaze)" opacity={0.7} stroke="var(--ink)" strokeWidth={1.5} />;
-                    })()}
-                    <text y={80} textAnchor="middle" fontSize={11} fill="var(--muted)" style={{ fontFamily: "var(--body)" }}>size not set yet</text>
-                  </svg>
-                )}
-              </div>
+              // show exactly what to measure: a ruler line across the widest part of this pot
+              <MeasureSurface img={photo} mode="view"
+                overlay={{ raw: null, shape: norm(chosen.outline), measure: measureLine && {
+                  ...measureLine,
+                  label: chosenFp ? `${fpLongSideCm(chosenFp).toFixed(1)} cm` : "? cm",
+                } }} />
             )}
 
             <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 12 }}>
-              {!(sizeLock === "card" && !showAllSizing) && sizeOption("type", "📏", "Type its widest measurement", "Quickest. Measure straight across the widest part with a ruler — for a round pot, that's its diameter.",
+              {!(sizeLock === "card" && !showAllSizing) && sizeOption("type", "📏", "Measure the red line", "Quickest. Hold a ruler across the pot where the red line is drawn on the photo, end to end, and type the length.",
                 <label style={labelStyle}>
-                  Widest measurement
+                  Length of the red line
                   <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
                     <input type="number" inputMode="decimal" step={0.1} min={0} value={typedCm} placeholder="e.g. 12.5" autoFocus
                       onChange={(e) => setTypedCm(e.target.value)} style={{ ...inputStyle, width: 110 }} />
