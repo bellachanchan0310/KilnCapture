@@ -4,21 +4,34 @@ import { useRef, useState } from "react";
 
 /* ---------------- Measure surface (image + line drag / freehand trace) ---------------- */
 
-export function MeasureSurface({ img, mode, lines = [], onLine, onTrace, onTap, busy, contourNorm, overlay, lineColors = ["#3E6B62", "#C4552D", "#8A5A83"] }) {
+// mode: "line" (drag a measuring line), "trace" (draw around the pot, or tap it for the AI) or
+// "view" (look only). `locked` (trace mode): an outline is already there, so taps and strokes do
+// nothing and only a double-tap (onDoubleTap) counts — an accidental touch can't lose the shape.
+// `overlay.measure`: a dimension line { a, b, label } in 0-1 coordinates, drawn ruler-style.
+export function MeasureSurface({ img, mode, lines = [], onLine, onTrace, onTap, onDoubleTap, locked = false, busy, contourNorm, overlay, lineColors = ["#3E6B62", "#C4552D", "#8A5A83"] }) {
   const boxRef = useRef(null);
   const [drag, setDrag] = useState(null);
   const [trace, setTrace] = useState([]);
+  const lockedTouch = useRef(null); // { x, y, moved } for the current touch while locked
+  const lastTap = useRef(null); // { x, y, t } of the previous tap while locked
   const rel = (e) => {
     const r = boxRef.current.getBoundingClientRect();
     return { x: e.clientX - r.left, y: e.clientY - r.top, bw: r.width, bh: r.height };
   };
   const down = (e) => {
+    if (mode === "view") return;
     e.currentTarget.setPointerCapture?.(e.pointerId);
     const p = rel(e);
+    if (mode === "trace" && locked) { lockedTouch.current = { x: p.x, y: p.y, moved: false }; return; }
     if (mode === "line") setDrag({ x1: p.x, y1: p.y, x2: p.x, y2: p.y });
     else setTrace([{ x: p.x, y: p.y }]);
   };
   const move = (e) => {
+    if (mode === "trace" && locked) {
+      const p = rel(e), s = lockedTouch.current;
+      if (s && Math.hypot(p.x - s.x, p.y - s.y) > 10) s.moved = true;
+      return;
+    }
     if (mode === "line" && drag) { const p = rel(e); setDrag((d) => ({ ...d, x2: p.x, y2: p.y })); }
     else if (mode === "trace" && trace.length) {
       const p = rel(e);
@@ -27,7 +40,19 @@ export function MeasureSurface({ img, mode, lines = [], onLine, onTrace, onTap, 
     }
   };
   const up = (e) => {
+    if (mode === "view") return;
     const p = rel(e);
+    if (mode === "trace" && locked) {
+      const s = lockedTouch.current;
+      lockedTouch.current = null;
+      if (!s || s.moved) { lastTap.current = null; return; }
+      const now = performance.now(), prev = lastTap.current;
+      if (prev && now - prev.t < 400 && Math.hypot(p.x - prev.x, p.y - prev.y) < 40) {
+        lastTap.current = null;
+        onDoubleTap?.();
+      } else lastTap.current = { x: p.x, y: p.y, t: now };
+      return;
+    }
     if (mode === "line" && drag) {
       if (Math.hypot(drag.x2 - drag.x1, drag.y2 - drag.y1) > 8) onLine(drag, { w: p.bw, h: p.bh });
       setDrag(null);
@@ -43,7 +68,7 @@ export function MeasureSurface({ img, mode, lines = [], onLine, onTrace, onTap, 
   const box = boxRef.current?.getBoundingClientRect();
   return (
     <div ref={boxRef} onPointerDown={down} onPointerMove={move} onPointerUp={up}
-      style={{ position: "relative", touchAction: "none", cursor: "crosshair", borderRadius: 14, overflow: "hidden", border: "1.5px solid var(--line)" }}>
+      style={{ position: "relative", touchAction: "none", cursor: mode === "view" ? "default" : locked ? "pointer" : "crosshair", userSelect: "none", WebkitUserSelect: "none", borderRadius: 14, overflow: "hidden", border: "1.5px solid var(--line)" }}>
       <img src={img} alt="" style={{ width: "100%", display: "block", userSelect: "none", pointerEvents: "none", opacity: busy ? 0.75 : 1, transition: "opacity 0.2s" }} />
       <svg style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}>
         {contourNorm && box && (
@@ -68,8 +93,32 @@ export function MeasureSurface({ img, mode, lines = [], onLine, onTrace, onTap, 
           )}
           <polygon points={overlay.shape.map((p) => `${p.x},${p.y}`).join(" ")} fill="rgba(62,107,98,0.28)"
             stroke="#3E6B62" strokeWidth={3} strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+          {overlay.measure && <DimensionLine {...overlay.measure} />}
         </svg>
       )}
+      {overlay?.measure?.label && trace.length === 0 && (
+        <div style={{
+          position: "absolute", left: `${((overlay.measure.a.x + overlay.measure.b.x) / 2) * 100}%`, top: `${((overlay.measure.a.y + overlay.measure.b.y) / 2) * 100}%`,
+          transform: "translate(-50%, -50%)", background: "#fff", color: "var(--ink)", border: "2px solid #C4552D", borderRadius: 999,
+          padding: "3px 10px", fontSize: 14, fontWeight: 800, whiteSpace: "nowrap", pointerEvents: "none", boxShadow: "0 2px 6px rgba(0,0,0,.25)",
+        }}>{overlay.measure.label}</div>
+      )}
     </div>
+  );
+}
+
+// A ruler-style dimension line: a bold line with a short cross-bar at each end, so it reads as
+// "measure from here to here". `a`, `b` and `ticks` are in 0-1 coordinates (see widestSpan).
+function DimensionLine({ a, b, ticks }) {
+  const seg = (p, q, w, color) => (
+    <line x1={p.x} y1={p.y} x2={q.x} y2={q.y} stroke={color} strokeWidth={w} strokeLinecap="round" vectorEffect="non-scaling-stroke" />
+  );
+  return (
+    <g pointerEvents="none">
+      {seg(a, b, 7, "#fff")}
+      {ticks.map(([p, q], i) => <g key={i}>{seg(p, q, 7, "#fff")}</g>)}
+      {seg(a, b, 3.5, "#C4552D")}
+      {ticks.map(([p, q], i) => <g key={i}>{seg(p, q, 3.5, "#C4552D")}</g>)}
+    </g>
   );
 }
