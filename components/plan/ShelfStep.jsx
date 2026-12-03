@@ -1,5 +1,6 @@
 import { ShelfSVG } from "@/components/plan/ShelfSVG";
 import { btnGhost, card } from "@/components/ui/styles";
+import { WALL_CLEAR } from "@/lib/constants";
 import { plural } from "@/lib/format";
 import { fpArea } from "@/lib/geometry/footprint";
 import { layerAllPots } from "@/lib/packing/planLoad";
@@ -32,6 +33,11 @@ export function ShelfStep({ planned, index: i, total, kiln, gap, headroom, shelf
               <b style={{ color: "var(--ink)", fontWeight: 600 }}>{layer.method}</b>
               {layer.tried && layer.tried.length > 1 && <> · best of {layer.tried.length} methods ({layer.tried.map((t) => `${t.name.toLowerCase()} ${t.count}`).join(", ")})</>}
               {layer.squeezed > 0 && <> · +{layer.squeezed} squeezed in</>}
+            </div>
+          )}
+          {layer.spread > 0 && (
+            <div style={{ fontSize: 12, color: "var(--glaze)", marginTop: 3 }}>
+              <b style={{ fontWeight: 600 }}>Spaced for an even firing</b> · the spare room went to the edge: middle pots {gap} cm apart, edge pots up to {(gap + 2 * layer.spread).toFixed(1)} cm apart, every pot at least {(WALL_CLEAR + layer.spread).toFixed(1)} cm from the wall
             </div>
           )}
         </div>

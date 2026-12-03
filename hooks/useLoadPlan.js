@@ -28,7 +28,7 @@ export function useLoadPlan({ active, labeledPots, kiln, gap, headroom, halfShel
   ])), [labeledPots, kiln, gap, headroom, halfShelves]);
 
   const [planned, setPlanned] = useState(null); // { key, result, final }
-  const [squeezeInfo, setSqueezeInfo] = useState(null); // { shelf, gained } while optimising
+  const [squeezeInfo, setSqueezeInfo] = useState(null); // { shelf, gained, spacing } while optimising
   const planning = active && planKey !== null && planned?.key !== planKey; // nothing to show yet
   const optimising = active && planKey !== null && planned?.key === planKey && !planned.final;
 
@@ -55,7 +55,7 @@ export function useLoadPlan({ active, labeledPots, kiln, gap, headroom, halfShel
         const end = performance.now() + 30;
         let r;
         do r = steps.next(); while (!r.done && performance.now() < end);
-        if (!r.done) { setSqueezeInfo({ shelf: progress.shelf, gained: progress.gained }); timer = setTimeout(tick, 0); return; }
+        if (!r.done) { setSqueezeInfo({ shelf: progress.shelf, gained: progress.gained, spacing: !!progress.spacing }); timer = setTimeout(tick, 0); return; }
         r.value.headroom = hr;
         setSqueezeInfo(null);
         setPlanned({ key: planKey, result: isBetter(r.value, quick) ? r.value : quick, final: true });
