@@ -10,6 +10,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { haptic } from "@/lib/haptics";
+import { clipHalfPlane, outlinePoints } from "@/lib/kilnGeometry";
 import { buildKilnScene, placedOutline } from "@/lib/kilnScene";
 
 const ELEVATION = 0.72; // radians above the horizon; fixed, so the kiln only turns about its axis
@@ -143,26 +144,30 @@ function createView(THREE, box, model, { onTap, onStep, label }) {
   sun.position.set(40, 90, 60);
   scene.add(sun);
 
-  const { W, D, round, height, shelfT, postSide } = model;
-  const R = W / 2;
+  const { W, D, height, shelfT, postSide, chamber, shelf: shelfRegion } = model;
+  const wallPts = outlinePoints(chamber, 96), shelfPts = outlinePoints(shelfRegion, 96);
   const toX = (x) => x - W / 2;
   const toZ = (y) => y - D / 2;
   const disposables = [];
   const keep = (o) => { disposables.push(o); return o; };
 
-  // kiln wall: rings at the floor and the lid, faint
+  // kiln wall in its real shape: outline at the floor and the lid, and the corners of a
+  // many-sided or box chamber, faint
   const wallMat = keep(new THREE.LineBasicMaterial({ color: 0x2b221c, transparent: true, opacity: 0.35 }));
   const ring = (y) => {
-    const pts = [];
-    if (round) for (let i = 0; i <= 96; i++) { const a = (i / 96) * Math.PI * 2; pts.push(new THREE.Vector3(R * Math.cos(a), y, R * Math.sin(a))); }
-    else for (const [x, z] of [[0, 0], [W, 0], [W, D], [0, D], [0, 0]]) pts.push(new THREE.Vector3(toX(x), y, toZ(z)));
+    const pts = [...wallPts, wallPts[0]].map((p) => new THREE.Vector3(toX(p.x), y, toZ(p.y)));
     scene.add(new THREE.Line(keep(new THREE.BufferGeometry().setFromPoints(pts)), wallMat));
   };
   ring(0);
   ring(height);
+  if (chamber.type === "poly") {
+    const cornerMat = keep(new THREE.LineBasicMaterial({ color: 0x2b221c, transparent: true, opacity: 0.12 }));
+    const segs = chamber.pts.flatMap((p) => [new THREE.Vector3(toX(p.x), 0, toZ(p.y)), new THREE.Vector3(toX(p.x), height, toZ(p.y))]);
+    scene.add(new THREE.LineSegments(keep(new THREE.BufferGeometry().setFromPoints(segs)), cornerMat));
+  }
   const floorMat = keep(new THREE.MeshBasicMaterial({ color: 0xcfbea5, transparent: true, opacity: 0.5, depthWrite: false }));
-  const floorGeo = keep(round ? new THREE.CircleGeometry(R, 96) : new THREE.PlaneGeometry(W, D));
-  const floor = new THREE.Mesh(floorGeo, floorMat);
+  const floorShape = new THREE.Shape(wallPts.map((p) => new THREE.Vector2(toX(p.x), -toZ(p.y))));
+  const floor = new THREE.Mesh(keep(new THREE.ShapeGeometry(floorShape)), floorMat);
   floor.rotation.x = -Math.PI / 2;
   scene.add(floor);
 
@@ -173,20 +178,9 @@ function createView(THREE, box, model, { onTap, onStep, label }) {
     g.rotateX(-Math.PI / 2);
     return keep(g);
   };
+  // a shelf in its real outline; a half shelf is the front half of it
   const slab = (z, half, mid) => {
-    let g;
-    if (!half) {
-      g = round ? new THREE.CylinderGeometry(R - 0.3, R - 0.3, shelfT, 96) : new THREE.BoxGeometry(W - 0.6, shelfT, D - 0.6);
-      g.translate(0, z + shelfT / 2, 0);
-      return keep(g);
-    }
-    if (round) {
-      const pts = [];
-      for (let i = 0; i <= 48; i++) { const a = (i / 48) * Math.PI; pts.push({ x: R + (R - 0.3) * Math.cos(a), y: R + (R - 0.3) * Math.sin(a) }); }
-      g = prism(pts, shelfT);
-    } else {
-      g = prism([{ x: 0.3, y: mid }, { x: W - 0.3, y: mid }, { x: W - 0.3, y: D - 0.3 }, { x: 0.3, y: D - 0.3 }], shelfT);
-    }
+    const g = prism(half ? clipHalfPlane(shelfPts, 0, 1, mid) : shelfPts, shelfT);
     g.translate(0, z, 0);
     return g;
   };

@@ -24,7 +24,7 @@ const isBetter = (a, b) => placedCount(a) !== placedCount(b) ? placedCount(a) > 
 export function useLoadPlan({ active, labeledPots, kiln, gap, headroom, halfShelves }) {
   const planKey = useMemo(() => (!kiln || labeledPots.length === 0 ? null : JSON.stringify([
     labeledPots.map((p) => [p.id, p.h, shapeKey(p.footprint)]),
-    kiln.shape, kiln.dia, kiln.w, kiln.d, kiln.height, gap, headroom, halfShelves,
+    kiln.shape, kiln.dia, kiln.w, kiln.d, kiln.sides, kiln.shelf, kiln.height, gap, headroom, halfShelves,
   ])), [labeledPots, kiln, gap, headroom, halfShelves]);
 
   const [planned, setPlanned] = useState(null); // { key, result, final }

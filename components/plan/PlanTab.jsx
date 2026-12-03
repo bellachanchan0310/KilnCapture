@@ -11,6 +11,7 @@ import { ShelfStep } from "@/components/plan/ShelfStep";
 import { Segmented } from "@/components/ui/Segmented";
 import { TextLinkButton } from "@/components/ui/TextLinkButton";
 import { card } from "@/components/ui/styles";
+import { kilnGeom } from "@/lib/kilnGeometry";
 import { layerAllPots } from "@/lib/packing/planLoad";
 
 export function PlanTab({
@@ -18,7 +19,7 @@ export function PlanTab({
   gap, onGapChange, headroom, onHeadroomChange, halfShelves, firingLog, onGoTab,
 }) {
   const { result, planning, optimising, squeezeInfo, stopOptimising } = plan;
-  const shelfArea = kiln ? (kiln.shape === "round" ? Math.PI * (kiln.dia / 2) ** 2 : kiln.w * kiln.d) : 1;
+  const shelfArea = kiln ? (kilnGeom(kiln).shelfArea) : 1;
   const placedCount = result ? result.layers.reduce((n, l) => n + layerAllPots(l).length, 0) : 0;
   const leftOut = result ? [...result.overflow.flatMap((l) => layerAllPots(l)), ...result.unplaceable] : [];
   const realFirings = firingLog.filter((f) => !f.sample);
@@ -71,7 +72,7 @@ export function PlanTab({
               )}
 
               <p style={{ fontSize: 12, color: "var(--muted)", textAlign: "center", lineHeight: 1.6, margin: 0 }}>
-                ▪ black squares are 1″ × 1″ posts · the shaded rim is the 1″ kept clear of the wall · the soft edge round each pot is half the {gap} cm gap, so pots whose edges touch are as close as allowed{halfShelves && <> · <span style={{ color: "var(--glaze)" }}>▪ teal squares hold the ½ shelf</span></>}
+                ▪ black squares are 1″ × 1″ posts · the outline is your kiln’s own shape; inside it, the dashed line is as far as pots may go (on the shelf, 1″ from the wall) · the soft edge round each pot is half the {gap} cm gap, so pots whose edges touch are as close as allowed{halfShelves && <> · <span style={{ color: "var(--glaze)" }}>▪ teal squares hold the ½ shelf</span></>}
                 {halfShelves && <><br />Split shelves: load the dashed pots first, then the ½ shelf and the pots on it.</>}
                 <br />Tap a pot to see its name. Turn each piece to match the drawing.
               </p>

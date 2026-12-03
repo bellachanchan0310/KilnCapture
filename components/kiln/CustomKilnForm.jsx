@@ -1,8 +1,9 @@
+import { KilnShapeIcon } from "@/components/kiln/KilnShapeIcon";
 import { Num } from "@/components/ui/Num";
 import { Txt } from "@/components/ui/Txt";
 import { btnPrimary, card, inputStyle, labelStyle } from "@/components/ui/styles";
 
-export const DEFAULT_CUSTOM_KILN = { name: "", shape: "round", dia: 45, w: 40, d: 40, height: 45 };
+export const DEFAULT_CUSTOM_KILN = { name: "", shape: "poly", sides: 8, dia: 45, w: 40, d: 40, height: 45 };
 
 // Interior dimensions of the user's own kiln. `value` is the draft, kept by the parent.
 export function CustomKilnForm({ value: newKiln, onChange, onSave }) {
@@ -14,15 +15,25 @@ export function CustomKilnForm({ value: newKiln, onChange, onSave }) {
         <label style={labelStyle}>
           Chamber shape
           <select value={newKiln.shape} onChange={(e) => onChange({ ...newKiln, shape: e.target.value })} style={{ ...inputStyle, padding: "9px 10px", fontSize: 14 }}>
-            <option value="round">Round / octagonal (top loader)</option>
+            <option value="poly">Many-sided (most top loaders)</option>
+            <option value="round">Round</option>
             <option value="rect">Rectangular (front loader)</option>
           </select>
         </label>
-        {newKiln.shape === "round"
-          ? <Num label="Interior Ø" value={newKiln.dia} onChange={(v) => onChange({ ...newKiln, dia: v })} />
+        {newKiln.shape === "poly" && (
+          <label style={labelStyle}>
+            Sides
+            <select value={newKiln.sides ?? 8} onChange={(e) => onChange({ ...newKiln, sides: Number(e.target.value) })} style={{ ...inputStyle, padding: "9px 10px", fontSize: 14 }}>
+              {[6, 7, 8, 9, 10, 12].map((n) => <option key={n} value={n}>{n}</option>)}
+            </select>
+          </label>
+        )}
+        {newKiln.shape !== "rect"
+          ? <Num label={newKiln.shape === "poly" ? "Across, corner to corner" : "Interior Ø"} value={newKiln.dia} onChange={(v) => onChange({ ...newKiln, dia: v })} />
           : (<><Num label="Width" value={newKiln.w} onChange={(v) => onChange({ ...newKiln, w: v })} />
               <Num label="Depth" value={newKiln.d} onChange={(v) => onChange({ ...newKiln, d: v })} /></>)}
         <Num label="Interior height" value={newKiln.height} onChange={(v) => onChange({ ...newKiln, height: v })} />
+        <KilnShapeIcon kiln={newKiln} size={52} />
         <button style={btnPrimary} onClick={onSave}>Save kiln</button>
       </div>
     </div>

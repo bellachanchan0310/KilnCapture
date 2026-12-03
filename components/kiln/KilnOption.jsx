@@ -1,3 +1,4 @@
+import { KilnShapeIcon } from "@/components/kiln/KilnShapeIcon";
 import { kilnSize } from "@/components/kiln/kilnSize";
 import { card } from "@/components/ui/styles";
 
@@ -10,7 +11,8 @@ export function KilnOption({ kiln: k, selected, onSelect }) {
       background: selected ? "#FCF3E8" : "#fff",
       display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, color: "var(--ink)",
     }}>
-      <div>
+      <KilnShapeIcon kiln={k} />
+      <div style={{ flex: 1, minWidth: 0 }}>
         <div style={{ fontFamily: "var(--display)", fontSize: 17, fontWeight: 700 }}>{k.name}</div>
         <div style={{ fontSize: 13, color: "var(--muted)" }}>{kilnSize(k)}</div>
       </div>
