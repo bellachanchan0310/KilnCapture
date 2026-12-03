@@ -12,7 +12,9 @@ export function PlanProgress({ planning, optimising, hasResult, potCount, squeez
         </span>
         {optimising && (
           <span style={{ display: "block", fontSize: 12.5, opacity: 0.8, marginTop: 2 }}>
-            Shelf {squeezeInfo?.shelf ?? 1}{squeezeInfo?.gained ? ` · room found for ${plural(squeezeInfo.gained, "more pot")}` : " · nudging pots to make room for more"}
+            Shelf {squeezeInfo?.shelf ?? 1}{squeezeInfo?.spacing
+              ? " · giving spare room to the edge, for an even firing"
+              : squeezeInfo?.gained ? ` · room found for ${plural(squeezeInfo.gained, "more pot")}` : " · nudging pots to make room for more"}
           </span>
         )}
       </span>
