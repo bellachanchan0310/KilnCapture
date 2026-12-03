@@ -42,7 +42,7 @@ export function PlanTab({
 
           {/* shelves as loading steps, bottom first */}
           {result.layers.map((planned, i) => (
-            <ShelfStep key={i} planned={planned} index={i} total={result.layers.length} kiln={kiln} headroom={result.headroom}
+            <ShelfStep key={i} planned={planned} index={i} total={result.layers.length} kiln={kiln} gap={gap} headroom={result.headroom}
               shelfArea={shelfArea} isDone={loaded.has(i)} onToggle={() => onToggleLoaded(i)} />
           ))}
 
@@ -54,7 +54,7 @@ export function PlanTab({
           )}
 
           <p style={{ fontSize: 12, color: "var(--muted)", textAlign: "center", lineHeight: 1.6, margin: 0 }}>
-            ▪ black squares are 1″ × 1″ posts{halfShelves && <> · <span style={{ color: "var(--glaze)" }}>▪ teal squares hold the ½ shelf</span></>}
+            ▪ black squares are 1″ × 1″ posts · the shaded rim is the 1″ kept clear of the wall · the soft edge round each pot is half the {gap} cm gap, so pots whose edges touch are as close as allowed{halfShelves && <> · <span style={{ color: "var(--glaze)" }}>▪ teal squares hold the ½ shelf</span></>}
             {halfShelves && <><br />Split shelves: load the dashed pots first, then the ½ shelf and the pots on it.</>}
             <br />Turn each piece to match the drawing.
           </p>

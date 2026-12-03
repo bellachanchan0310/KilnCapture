@@ -5,7 +5,7 @@ import { fpArea } from "@/lib/geometry/footprint";
 import { layerAllPots } from "@/lib/packing/planLoad";
 
 // One shelf as a loading step (bottom first), with a "Mark loaded" tick.
-export function ShelfStep({ planned, index: i, total, kiln, headroom, shelfArea, isDone, onToggle }) {
+export function ShelfStep({ planned, index: i, total, kiln, gap, headroom, shelfArea, isDone, onToggle }) {
   const last = i === total - 1;
   // nothing stands on the top shelf, so it needs no posts
   const layer = last && planned.hasPostsAbove ? { ...planned, posts: [], halfPosts: planned.halfPosts, hasPostsAbove: false } : planned;
@@ -43,7 +43,7 @@ export function ShelfStep({ planned, index: i, total, kiln, headroom, shelfArea,
       {!isDone && (
         <>
           <div style={{ display: "flex", justifyContent: "center", marginTop: 8 }}>
-            <ShelfSVG layer={layer} kiln={kiln} index={i} />
+            <ShelfSVG layer={layer} kiln={kiln} index={i} gap={gap} />
           </div>
           <div style={{ fontSize: 12.5, color: "var(--muted)", textAlign: "center" }}>
             {layer.isBottom && "Sits on 1″ risers, with at least 4″ of room for tall pots. "}

@@ -2,6 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { layerAllPots, planLoad, planSteps } from "@/lib/packing/planLoad";
 import { shapeKey } from "@/lib/packing/shapeKey";
 
+// how hard the optimiser works per shelf, counted in steps (never in time, so every device agrees)
+const PLAN_EFFORT = 12;
+
 const placedCount = (r) => r.layers.reduce((n, l) => n + layerAllPots(l).length, 0);
 // more pots placed wins, then fewer shelves, then less height
 const isBetter = (a, b) => placedCount(a) !== placedCount(b) ? placedCount(a) > placedCount(b)
@@ -46,7 +49,7 @@ export function useLoadPlan({ active, labeledPots, kiln, gap, headroom, halfShel
       const progress = { shelf: 1, gained: 0, stop: false };
       squeezeRef.current = progress;
       setSqueezeInfo({ shelf: 1, gained: 0 });
-      const steps = planSteps(lp, k, settings, { budgetMs: 2500, progress });
+      const steps = planSteps(lp, k, settings, { effort: PLAN_EFFORT, progress });
       const tick = () => {
         if (cancelled) return;
         const end = performance.now() + 30;
