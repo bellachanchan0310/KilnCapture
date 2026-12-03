@@ -47,7 +47,55 @@ If the outline won't settle, use "Photo + trace by hand" instead.
   short pots if there are no tall ones
 - Optional half-shelf split layers
 
-## Files
+## How the optimiser packs a shelf
 
-- `app/KilnLoadingPlanner.jsx` — the whole app
-- `app/page.js`, `app/layout.js` — Next.js shell
+1. **Greedy fill**: pots go in largest first, each at the snuggest spot near the packing front,
+   tried from four directions; a tidy-rows pattern is also tried for batches of identical pots.
+2. **Compact and refill**: every pot is pulled toward one side while they push each other apart,
+   so scattered slivers of free space merge into one opening, which the greedy fill then uses.
+   Repeated from 8 directions.
+3. **Squeeze in**: one more pot is dropped into each of the best near-miss holes and everything
+   is jostled apart; kept only if nothing overlaps.
+
+Every final layout is re-checked with exact geometry (`lib/packing/validate.js`). The optimiser
+is deterministic: its work is counted in steps, never in time, so the same pots always give the
+same plan on every device.
+
+## Development
+
+```bash
+npm run dev     # start the app at http://localhost:3000
+npm test        # unit tests (Vitest)
+npm run lint    # ESLint (Next.js rules)
+npm run build   # production build
+npm run bench   # packing benchmark: irregular pots, pots per shelf, shelves, rule checks
+```
+
+## Project structure
+
+```
+app/                    Next.js routes: layout, page, global CSS
+components/
+  KilnLoadingPlanner.jsx  app shell: state and tab switching
+  pots/                 Pots tab, manual size form, pot details modal
+  scan/                 photo scan modal and the measuring/tracing surface
+  kiln/                 Kiln tab: kiln picker, custom kiln form, half shelves
+  plan/                 Plan tab: progress, summary, shelf steps, drawings
+  insights/             Insights tab: charts and firing history
+  footprint/            pot outline drawings
+  layout/               bottom navigation, logo
+  ui/                   shared inputs, buttons, toast, styles
+hooks/                  React hooks: pots, load plan, firing log, toast, haptics
+lib/                    plain JavaScript, no React
+  constants.js          loading rules (wall clearance, shelf and post sizes)
+  geometry/             footprint maths, polygons, hand-drawn shape recognition
+  packing/              the planner: raster nesting, exact clearance,
+                        squeeze-in optimiser, lattice rows, shelf posts, layers
+  vision/               on-device AI outlining and colour segmentation
+  firings.js            firing records and statistics
+  format.js, kilns.js, haptics.js
+public/ai/              MediaPipe model and WebAssembly files
+```
+
+Imports use the `@/` alias for the project root (see `jsconfig.json`).
+Tests sit next to the code they cover, as `*.test.js`.

@@ -1,3 +1,5 @@
+import "./globals.css";
+
 export const metadata = {
   title: "Kiln Loader",
   description: "Scan pots, pick a kiln, and optimise your kiln load.",

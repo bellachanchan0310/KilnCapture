@@ -1,0 +1,17 @@
+@import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,700;9..144,900&family=Albert+Sans:wght@400;600;700&display=swap');
+
+:root {
+  --clay: #B54A24; --ember: #E07A3F; --bisque: #F6EFE6; --ink: #2B221C;
+  --line: #D8C9B2; --muted: #7A6B5C; --glaze: #3E6B62; --warn-bg: #FBE3D6;
+  --display: 'Fraunces', serif; --body: 'Albert Sans', sans-serif;
+}
+html { overflow-y: scroll; scrollbar-gutter: stable; }
+* { box-sizing: border-box; }
+button:active { transform: translateY(1px); }
+button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible { outline: 3px solid var(--ember); outline-offset: 2px; }
+details > summary { list-style: none; cursor: pointer; }
+details > summary::-webkit-details-marker { display: none; }
+@keyframes kl-spin { to { transform: rotate(360deg); } }
+.kl-spin { animation: kl-spin 0.9s linear infinite; }
+@media (max-width: 560px) { .kl-tag { display: none; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } .kl-spin { animation-duration: 3s; } }
