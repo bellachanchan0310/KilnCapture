@@ -1,7 +1,7 @@
 import { FootprintThumb } from "@/components/footprint/FootprintThumb";
 import { Num } from "@/components/ui/Num";
 import { Txt } from "@/components/ui/Txt";
-import { btnGhost, card, inputStyle, labelStyle } from "@/components/ui/styles";
+import { btnGhost, card } from "@/components/ui/styles";
 import { describeFp } from "@/lib/geometry/footprint";
 import { scalePoly } from "@/lib/geometry/polygon";
 
@@ -45,17 +45,8 @@ export function InfoModal({ pot, count, label, onChange, onClose, onRemove }) {
                 </>
               )}
               {fp.type === "poly" && (
-                <label style={labelStyle}>
-                  Resize traced shape
-                  <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <input type="number" step={1} min={10} value={fp.scale ?? 100}
-                      onChange={(e) => {
-                        const pct = parseFloat(e.target.value) || 100;
-                        setFp({ scale: pct, pts: scalePoly(fp.basePts || fp.pts, pct / 100) });
-                      }} style={{ ...inputStyle, width: 80 }} />
-                    <span style={{ fontSize: 12, textTransform: "none" }}>%</span>
-                  </span>
-                </label>
+                <Num label="Resize traced shape" value={fp.scale ?? 100} suffix="%" step={1} min={10} width={80}
+                  onChange={(pct) => setFp({ scale: pct, pts: scalePoly(fp.basePts || fp.pts, pct / 100) })} />
               )}
               <Num label="Height" value={pot.h} onChange={(v) => onChange({ h: v })} step={0.1} min={0.1} />
             </div>

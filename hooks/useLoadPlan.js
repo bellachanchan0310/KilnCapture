@@ -21,11 +21,11 @@ const isBetter = (a, b) => placedCount(a) !== placedCount(b) ? placedCount(a) > 
  * pots onto each shelf in the background (small slices of work, so the page stays smooth)
  * and swaps in its plan if it is better. `stopOptimising` ("Use this plan") stops it early.
  */
-export function useLoadPlan({ active, labeledPots, kiln, gap, headroom, halfShelves }) {
+export function useLoadPlan({ active, labeledPots, kiln, gap, headroom, halfShelves, shelves = null }) {
   const planKey = useMemo(() => (!kiln || labeledPots.length === 0 ? null : JSON.stringify([
     labeledPots.map((p) => [p.id, p.h, shapeKey(p.footprint)]),
-    kiln.shape, kiln.dia, kiln.w, kiln.d, kiln.sides, kiln.shelf, kiln.height, gap, headroom, halfShelves,
-  ])), [labeledPots, kiln, gap, headroom, halfShelves]);
+    kiln.shape, kiln.dia, kiln.w, kiln.d, kiln.sides, kiln.shelf, kiln.height, gap, headroom, halfShelves, shelves,
+  ])), [labeledPots, kiln, gap, headroom, halfShelves, shelves]);
 
   const [planned, setPlanned] = useState(null); // { key, result, final }
   const [squeezeInfo, setSqueezeInfo] = useState(null); // { shelf, gained, spacing } while optimising
@@ -33,7 +33,7 @@ export function useLoadPlan({ active, labeledPots, kiln, gap, headroom, halfShel
   const optimising = active && planKey !== null && planned?.key === planKey && !planned.final;
 
   const planInputs = useRef(null);
-  planInputs.current = { labeledPots, kiln, gap, headroom, halfShelves };
+  planInputs.current = { labeledPots, kiln, gap, headroom, halfShelves, shelves };
   const plannedRef = useRef(null);
   plannedRef.current = planned;
   const squeezeRef = useRef(null);
@@ -42,8 +42,8 @@ export function useLoadPlan({ active, labeledPots, kiln, gap, headroom, halfShel
     if (!active || planKey === null) return;
     const have = plannedRef.current;
     if (have?.key === planKey && have.final) return;
-    const { labeledPots: lp, kiln: k, gap: g, headroom: hr, halfShelves: hs } = planInputs.current;
-    const settings = { gap: g, headroom: hr, halfShelves: hs };
+    const { labeledPots: lp, kiln: k, gap: g, headroom: hr, halfShelves: hs, shelves: sv } = planInputs.current;
+    const settings = { gap: g, headroom: hr, halfShelves: hs, shelves: sv };
     let cancelled = false, timer = null;
     const optimise = (quick) => {
       const progress = { shelf: 1, gained: 0, stop: false };

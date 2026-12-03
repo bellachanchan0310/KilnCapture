@@ -20,9 +20,10 @@ export function MeasureSurface({ img, mode, lines = [], onLine, onTrace, onTap, 
   };
   const down = (e) => {
     if (mode === "view") return;
-    e.currentTarget.setPointerCapture?.(e.pointerId);
     const p = rel(e);
+    // locked: just note the touch (no capture, so a swipe scrolls the page as usual)
     if (mode === "trace" && locked) { lockedTouch.current = { x: p.x, y: p.y, moved: false }; return; }
+    e.currentTarget.setPointerCapture?.(e.pointerId);
     if (mode === "line") setDrag({ x1: p.x, y1: p.y, x2: p.x, y2: p.y });
     else setTrace([{ x: p.x, y: p.y }]);
   };
@@ -68,7 +69,10 @@ export function MeasureSurface({ img, mode, lines = [], onLine, onTrace, onTap, 
   const box = boxRef.current?.getBoundingClientRect();
   return (
     <div ref={boxRef} onPointerDown={down} onPointerMove={move} onPointerUp={up}
-      style={{ position: "relative", touchAction: "none", cursor: mode === "view" ? "default" : locked ? "pointer" : "crosshair", userSelect: "none", WebkitUserSelect: "none", borderRadius: 14, overflow: "hidden", border: "1.5px solid var(--line)" }}>
+      onPointerCancel={() => { lockedTouch.current = null; lastTap.current = null; setDrag(null); setTrace([]); }}
+      // drawing needs every touch; a locked outline or a picture only to look at lets the page
+      // scroll under the finger (double-tap still works: "pan-y" leaves taps to the page)
+      style={{ position: "relative", touchAction: mode === "view" || (mode === "trace" && locked) ? "pan-y" : "none", cursor: mode === "view" ? "default" : locked ? "pointer" : "crosshair", userSelect: "none", WebkitUserSelect: "none", borderRadius: 14, overflow: "hidden", border: "1.5px solid var(--line)" }}>
       <img src={img} alt="" style={{ width: "100%", display: "block", userSelect: "none", pointerEvents: "none", opacity: busy ? 0.75 : 1, transition: "opacity 0.2s" }} />
       <svg style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}>
         {contourNorm && box && (
