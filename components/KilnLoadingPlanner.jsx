@@ -4,12 +4,12 @@
    KILN LOADING PLANNER
    App shell: owns the app's state and switches between the four tabs.
    - Pots: scan or type in pots (components/pots, components/scan)
-   - Kiln: pick or add a kiln (components/kiln)
+   - Kiln: the user's own kilns and shelves (components/kiln)
    - Plan: the shelf-by-shelf load plan (components/plan, lib/packing)
    - Insights: trends from logged firings (components/insights)
    ============================================================ */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { InsightsView } from "@/components/insights/InsightsView";
 import { DEFAULT_CUSTOM_KILN } from "@/components/kiln/CustomKilnForm";
 import { KilnTab } from "@/components/kiln/KilnTab";
@@ -28,12 +28,13 @@ import { useButtonHaptics } from "@/hooks/useButtonHaptics";
 import { useFiringLog } from "@/hooks/useFiringLog";
 import { useHapticsSetting } from "@/hooks/useHapticsSetting";
 import { useLoadPlan } from "@/hooks/useLoadPlan";
+import { useMyKilns } from "@/hooks/useMyKilns";
 import { usePots } from "@/hooks/usePots";
 import { useToast } from "@/hooks/useToast";
 import { firingRecord, newestFirst, sampleFirings } from "@/lib/firings";
 import { plural, today } from "@/lib/format";
-import { PRESET_KILNS } from "@/lib/kilns";
 import { layerAllPots } from "@/lib/packing/planLoad";
+import { planningKiln, shelfSettings } from "@/lib/shelves";
 
 export default function KilnLoadingPlanner() {
   const [tab, setTab] = useState("pots");
@@ -56,26 +57,22 @@ export default function KilnLoadingPlanner() {
   const [showManual, setShowManual] = useState(false);
   const [manual, setManual] = useState(EMPTY_MANUAL_POT);
 
-  // kiln
-  const [customKilns, setCustomKilns] = useState([]);
-  const [kilnId, setKilnId] = useState(null);
-  const [changingKiln, setChangingKiln] = useState(false);
-  const [addingKiln, setAddingKiln] = useState(false);
+  // kiln: the user's own kilns (saved on this device), and the one being loaded
+  const my = useMyKilns();
   const [newKiln, setNewKiln] = useState(DEFAULT_CUSTOM_KILN);
-  const allKilns = [...PRESET_KILNS, ...customKilns];
-  const kiln = allKilns.find((k) => k.id === kilnId) || null;
-  const selectKiln = (id) => { setKilnId(id); setChangingKiln(false); };
-  const saveNewKiln = () => {
-    const id = "custom" + Date.now();
-    setCustomKilns((c) => [...c, { ...newKiln, id, name: newKiln.name || "My kiln" }]);
-    setKilnId(id); setAddingKiln(false); setChangingKiln(false);
+  const saveNewKiln = () => { my.addCustom({ ...newKiln, name: newKiln.name || "My kiln" }); setNewKiln(DEFAULT_CUSTOM_KILN); };
+  const removeKiln = (k) => {
+    const gone = my.removeKiln(k.id);
+    if (gone) showToast(`Removed ${k.name}`, "Undo", () => my.restoreKiln(gone));
   };
+  // the plan stands pots on the user's own shelves, when they have listed them
+  const kiln = useMemo(() => (my.selected ? planningKiln(my.selected) : null), [my.selected]);
+  const { shelves, halfShelves } = useMemo(() => (my.selected ? shelfSettings(my.selected) : { shelves: null, halfShelves: false }), [my.selected]);
 
   // plan
   const [gap, setGap] = useState(0.6);
   const [headroom, setHeadroom] = useState(1.0);
-  const [halfShelves, setHalfShelves] = useState(false);
-  const plan = useLoadPlan({ active: tab === "plan", labeledPots, kiln, gap, headroom, halfShelves });
+  const plan = useLoadPlan({ active: tab === "plan", labeledPots, kiln, gap, headroom, halfShelves, shelves });
   const { result, planResult, planning, optimising } = plan;
   const [loaded, setLoaded] = useState(() => new Set()); // shelves ticked off while loading
   useEffect(() => { setLoaded(new Set()); }, [planResult]); // a new plan starts loading from scratch
@@ -136,13 +133,7 @@ export default function KilnLoadingPlanner() {
           />
         )}
         {tab === "kiln" && (
-          <KilnTab
-            kiln={kiln} kilnId={kilnId} allKilns={allKilns} onSelectKiln={selectKiln}
-            changingKiln={changingKiln} onChangingKiln={setChangingKiln}
-            addingKiln={addingKiln} onAddingKiln={setAddingKiln}
-            newKiln={newKiln} onNewKilnChange={setNewKiln} onSaveNewKiln={saveNewKiln}
-            halfShelves={halfShelves} onToggleHalfShelves={() => setHalfShelves(!halfShelves)}
-          />
+          <KilnTab my={my} newKiln={newKiln} onNewKilnChange={setNewKiln} onSaveNewKiln={saveNewKiln} onRemoved={removeKiln} />
         )}
         {tab === "plan" && (
           <PlanTab

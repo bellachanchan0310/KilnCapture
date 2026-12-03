@@ -27,6 +27,7 @@ export function ShelfStep({ planned, index: i, total, kiln, gap, headroom, shelf
             {layer.kind === "split"
               ? <>{plural(all.length, "pot")}: {layer.tall.pots.length} tall, {layer.tier1.pots.length} below and {layer.tier2.pots.length} on the ½ shelf</>
               : <>{plural(all.length, "pot")} · tallest {layer.tallest} cm · {((potArea / shelfArea) * 100).toFixed(0)}% of the shelf</>}
+            {layer.shelfUse === "halves" && <> · on 2 half shelves</>}
           </div>
           {layer.method && (
             <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 3 }}>

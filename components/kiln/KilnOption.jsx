@@ -5,7 +5,7 @@ import { card } from "@/components/ui/styles";
 export function KilnOption({ kiln: k, selected, onSelect }) {
   return (
     <button onClick={onSelect} style={{
-      ...card, textAlign: "left", cursor: "pointer", fontFamily: "inherit",
+      ...card, width: "100%", textAlign: "left", cursor: "pointer", fontFamily: "inherit",
       borderColor: selected ? "var(--clay)" : "var(--line)",
       borderWidth: selected ? 2.5 : 1.5,
       background: selected ? "#FCF3E8" : "#fff",
