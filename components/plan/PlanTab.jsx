@@ -1,9 +1,14 @@
+"use client";
+
+import { useState } from "react";
+import { KilnViewer3D } from "@/components/plan/KilnViewer3D";
 import { LeftOutNotice } from "@/components/plan/LeftOutNotice";
 import { LoadingRules } from "@/components/plan/LoadingRules";
 import { PlanProgress } from "@/components/plan/PlanProgress";
 import { PlanSummary } from "@/components/plan/PlanSummary";
 import { RecentFirings } from "@/components/plan/RecentFirings";
 import { ShelfStep } from "@/components/plan/ShelfStep";
+import { Segmented } from "@/components/ui/Segmented";
 import { TextLinkButton } from "@/components/ui/TextLinkButton";
 import { card } from "@/components/ui/styles";
 import { layerAllPots } from "@/lib/packing/planLoad";
@@ -17,6 +22,7 @@ export function PlanTab({
   const placedCount = result ? result.layers.reduce((n, l) => n + layerAllPots(l).length, 0) : 0;
   const leftOut = result ? [...result.overflow.flatMap((l) => layerAllPots(l)), ...result.unplaceable] : [];
   const realFirings = firingLog.filter((f) => !f.sample);
+  const [view, setView] = useState("2d");
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -40,24 +46,37 @@ export function PlanTab({
 
           <PlanSummary result={result} kiln={kiln} potCount={potCount} placedCount={placedCount} loadedCount={loaded.size} allLoaded={allLoaded} />
 
-          {/* shelves as loading steps, bottom first */}
-          {result.layers.map((planned, i) => (
-            <ShelfStep key={i} planned={planned} index={i} total={result.layers.length} kiln={kiln} gap={gap} headroom={result.headroom}
-              shelfArea={shelfArea} isDone={loaded.has(i)} onToggle={() => onToggleLoaded(i)} />
-          ))}
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+            <div style={{ fontFamily: "var(--display)", fontSize: 18, fontWeight: 700 }}>Shelves</div>
+            <Segmented label="Plan view" value={view} onChange={setView} options={[["2d", "2D"], ["3d", "3D"]]} />
+          </div>
 
-          {allLoaded && (
-            <div style={{ ...card, borderColor: "var(--glaze)", textAlign: "center" }}>
-              <div style={{ fontFamily: "var(--display)", fontSize: 18, fontWeight: 700 }}>Kiln loaded 🎉</div>
-              <div style={{ fontSize: 13, color: "var(--muted)" }}>Log the firing below to add today&apos;s date to every pot&apos;s history.</div>
+          {view === "3d" ? (
+            <div style={card}>
+              <KilnViewer3D result={result} kiln={kiln} headroom={result.headroom} />
             </div>
-          )}
+          ) : (
+            <>
+              {/* shelves as loading steps, bottom first */}
+              {result.layers.map((planned, i) => (
+                <ShelfStep key={i} planned={planned} index={i} total={result.layers.length} kiln={kiln} gap={gap} headroom={result.headroom}
+                  shelfArea={shelfArea} isDone={loaded.has(i)} onToggle={() => onToggleLoaded(i)} />
+              ))}
 
-          <p style={{ fontSize: 12, color: "var(--muted)", textAlign: "center", lineHeight: 1.6, margin: 0 }}>
-            ▪ black squares are 1″ × 1″ posts · the shaded rim is the 1″ kept clear of the wall · the soft edge round each pot is half the {gap} cm gap, so pots whose edges touch are as close as allowed{halfShelves && <> · <span style={{ color: "var(--glaze)" }}>▪ teal squares hold the ½ shelf</span></>}
-            {halfShelves && <><br />Split shelves: load the dashed pots first, then the ½ shelf and the pots on it.</>}
-            <br />Turn each piece to match the drawing.
-          </p>
+              {allLoaded && (
+                <div style={{ ...card, borderColor: "var(--glaze)", textAlign: "center" }}>
+                  <div style={{ fontFamily: "var(--display)", fontSize: 18, fontWeight: 700 }}>Kiln loaded 🎉</div>
+                  <div style={{ fontSize: 13, color: "var(--muted)" }}>Log the firing below to add today&apos;s date to every pot&apos;s history.</div>
+                </div>
+              )}
+
+              <p style={{ fontSize: 12, color: "var(--muted)", textAlign: "center", lineHeight: 1.6, margin: 0 }}>
+                ▪ black squares are 1″ × 1″ posts · the shaded rim is the 1″ kept clear of the wall · the soft edge round each pot is half the {gap} cm gap, so pots whose edges touch are as close as allowed{halfShelves && <> · <span style={{ color: "var(--glaze)" }}>▪ teal squares hold the ½ shelf</span></>}
+                {halfShelves && <><br />Split shelves: load the dashed pots first, then the ½ shelf and the pots on it.</>}
+                <br />Tap a pot to see its name. Turn each piece to match the drawing.
+              </p>
+            </>
+          )}
 
           <LoadingRules gap={gap} onGapChange={onGapChange} headroom={headroom} onHeadroomChange={onHeadroomChange} />
 

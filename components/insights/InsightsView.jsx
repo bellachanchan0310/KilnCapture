@@ -8,6 +8,7 @@ import { num, tdStyle, thStyle } from "@/components/insights/styles";
 import { btnGhost, btnPrimary, card, inputStyle } from "@/components/ui/styles";
 import { FIRING_TYPES, TYPE_COLOR, localDay, mean, monthKey, monthLabel, parseDay, pct, quantile } from "@/lib/firings";
 import { plural } from "@/lib/format";
+import { Segmented } from "@/components/ui/Segmented";
 
 export function InsightsView({ firings, onLoadSample, onClearSample, onDelete, onGoPlan }) {
   const [period, setPeriod] = useState("90");
@@ -108,13 +109,7 @@ export function InsightsView({ firings, onLoadSample, onClearSample, onDelete, o
     const rows = cur.map((f) => [f.date, f.type, `"${f.kiln.replace(/"/g, '""')}"`, f.shelves, f.pots, Math.round(f.usage * 100), Math.round(f.heightUsage * 100), f.leftOut || 0].join(","));
     try { await navigator.clipboard.writeText([head, ...rows].join("\n")); setCopied(true); setTimeout(() => setCopied(false), 2000); } catch { setCopied(false); }
   };
-  const seg = (value, set, options) => (
-    <div role="group" style={{ display: "flex", background: "#EDE1CE", borderRadius: 10, padding: 3, border: "1.5px solid var(--line)" }}>
-      {options.map(([v, l]) => (
-        <button key={v} onClick={() => set(v)} aria-pressed={value === v} style={{ border: "none", borderRadius: 8, padding: "7px 10px", fontFamily: "inherit", fontSize: 13, fontWeight: 600, cursor: "pointer", background: value === v ? "var(--ink)" : "transparent", color: value === v ? "var(--bisque)" : "var(--ink)", minHeight: 34 }}>{l}</button>
-      ))}
-    </div>
-  );
+  const seg = (value, set, options) => <Segmented value={value} onChange={set} options={options} />;
   const h2 = (t, sub) => (
     <div style={{ marginBottom: 8 }}>
       <div style={{ fontFamily: "var(--display)", fontSize: 17, fontWeight: 700 }}>{t}</div>
