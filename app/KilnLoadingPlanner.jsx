@@ -1901,7 +1901,7 @@ function ScanModal({ onClose, onSave, onDiscard, potCount = 0, lastHeight = null
   // loading | mode | live | traceReady | trace | size | height | heightPhoto
   // Once a batch has a mode (set by the first saved pot), skip the mode screen entirely.
   const [stage, setStage] = useState(
-    initialPhoto ? "loading" : batchMode === "live" ? "live" : batchMode === "trace" ? "traceReady" : "mode");
+    initialPhoto ? "loading" : "traceReady");
   const [photo, setPhoto] = useState(null);
   // all outline and scale maths happen in the photo's own pixels, independent of screen size
   const [photoInfo, setPhotoInfo] = useState(null); // { w, h, src: "live" | "photo" }
@@ -1948,48 +1948,6 @@ function ScanModal({ onClose, onSave, onDiscard, potCount = 0, lastHeight = null
   useEffect(() => { sensRef.current = sens; }, [sens]);
   useEffect(() => { maskViewRef.current = maskView; }, [maskView]);
 
-  // live camera lifecycle
-  useEffect(() => {
-    if (stage !== "live") return;
-    let interval;
-    (async () => {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
-        streamRef.current = stream;
-        if (videoRef.current) { videoRef.current.srcObject = stream; await videoRef.current.play(); }
-        interval = setInterval(() => {
-          const v = videoRef.current, wc = workRef.current;
-          if (!v || !wc || !v.videoWidth) return;
-          const sc = 240 / Math.max(v.videoWidth, v.videoHeight);
-          const w = Math.max(2, Math.round(v.videoWidth * sc)), h = Math.max(2, Math.round(v.videoHeight * sc));
-          wc.width = w; wc.height = h;
-          const ctx = wc.getContext("2d", { willReadFrequently: true });
-          ctx.drawImage(v, 0, 0, w, h);
-          const res = segmentFrame(ctx.getImageData(0, 0, w, h).data, w, h, sensRef.current);
-          liveContour.current = res.contour;
-          setContourNorm(res.contour);
-          // mask view: tint every pixel the detector counts as "object"
-          const mc = maskRef.current;
-          if (mc) {
-            mc.width = w; mc.height = h;
-            const mctx = mc.getContext("2d");
-            if (maskViewRef.current) {
-              const img = mctx.createImageData(w, h);
-              for (let i = 0; i < w * h; i++) {
-                if (res.mask[i]) { img.data[4 * i] = 62; img.data[4 * i + 1] = 220; img.data[4 * i + 2] = 180; img.data[4 * i + 3] = 150; }
-              }
-              mctx.putImageData(img, 0, 0);
-            } else mctx.clearRect(0, 0, w, h);
-          }
-        }, 350);
-      } catch (err) {
-        setCamError("Live camera isn't available here (permission or environment). Use trace mode instead — it opens your camera through the photo picker.");
-        setStage("mode");
-      }
-    })();
-    return () => { clearInterval(interval); streamRef.current?.getTracks().forEach((t) => t.stop()); };
-  }, [stage]);
-
   // Run ink-to-shape on an outline (photo px) and preselect the best guess
   const refine = (stroke, source = "drawn") => {
     const rec = recognizeShape(stroke);
@@ -2023,32 +1981,6 @@ function ScanModal({ onClose, onSave, onDiscard, potCount = 0, lastHeight = null
     } finally {
       if (run === aiRun.current) setAiBusy(false);
     }
-  };
-
-  const captureLive = () => {
-    const v = videoRef.current;
-    if (!v || !v.videoWidth) return;
-    const W = v.videoWidth, H = v.videoHeight;
-    const c = document.createElement("canvas");
-    c.width = W; c.height = H;
-    c.getContext("2d").drawImage(v, 0, 0);
-    const dataUrl = c.toDataURL("image/jpeg", 0.85);
-    const info = { w: W, h: H, src: "live" };
-    setPhoto(dataUrl);
-    setPhotoInfo(info);
-    setOutlines({});
-    const live = liveContour.current;
-    if (live) {
-      // show the colour outline straight away, then let the AI refine it
-      refine(live.map((p) => ({ x: p.x * W, y: p.y * H })), "colour");
-      const cx = live.reduce((t, p) => t + p.x, 0) / live.length, cy = live.reduce((t, p) => t + p.y, 0) / live.length;
-      runAi(dataUrl, info, { x: cx, y: cy }, { auto: true });
-    } else {
-      setInk(null); setChoice(null); // nothing detected: the user taps the pot on the photo
-    }
-    setContourNorm(null);
-    streamRef.current?.getTracks().forEach((t) => t.stop());
-    setStage("trace");
   };
 
   // load a top-down photo and go straight to tracing
@@ -2167,18 +2099,11 @@ function ScanModal({ onClose, onSave, onDiscard, potCount = 0, lastHeight = null
   // photo picker is allowed to open straight away.
   const startCapture = (mode) => {
     resetPot();
-    if (mode === "live") { setCamError(null); setStage("live"); }
-    else { setStage("traceReady"); fileRef.current?.click(); }
-  };
-
-  // discreet mode switch: changes the batch mode and restarts capture in it
-  const switchMode = (mode) => {
-    onBatchMode(mode);
-    startCapture(mode);
+    setStage("traceReady"); fileRef.current?.click();
   };
 
   // the batch's capture mode: fixed by the first saved pot
-  const currentMode = () => batchMode || (photoInfo?.src === "live" ? "live" : "trace");
+  const currentMode = () => "trace";
 
   // Save this pot once. The first saved pot fixes the batch mode; card and
   // same-as-last sizing carry over to the next pots, typed sizing asks again.
@@ -2262,88 +2187,20 @@ function ScanModal({ onClose, onSave, onDiscard, potCount = 0, lastHeight = null
                 </li>
               ))}
             </ol>
-            {(stage === "live" || stage === "traceReady" || stage === "trace") && (
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <span>{batchMode ? "Batch mode" : "Mode"}</span>
-            <span role="group" aria-label="Capture mode" style={{ display: "inline-flex", border: "1px solid var(--line)", borderRadius: 14, overflow: "hidden", background: "#fff" }}>
-              {[["live", "🎥 Live"], ["trace", "✏️ Trace"]].map(([m, label]) => {
-                // a live capture being checked is still live mode
-                const on = (stage === "live" || (stage === "trace" && photoInfo?.src === "live") ? "live" : "trace") === m;
-                return (
-                  <button key={m} aria-pressed={on} onClick={() => !on && switchMode(m)} style={{
-                    border: "none", padding: "3px 9px", fontSize: 11.5, fontFamily: "inherit", cursor: on ? "default" : "pointer",
-                    background: on ? "var(--ink)" : "transparent", color: on ? "var(--bisque)" : "var(--muted)", fontWeight: on ? 700 : 400,
-                  }}>{label}</button>
-                );
-              })}
-            </span>
-            </span>
-            )}
           </div>
         )}
 
         {stage === "traceReady" && (
           <>
-            {banner("Next pot", "Take a top-down photo of the next pot, then trace it.")}
+            {banner(potCount > 0 ? "Next pot" : "Photograph a pot", "Take a top-down photo of the pot, then trace around it.")}
             <button style={{ ...btnPrimary, width: "100%", padding: "16px 20px", fontSize: 16 }} onClick={() => fileRef.current.click()}>
-              📷 Take photo of the next pot
+              📷 Take a photo
             </button>
             <button style={{ ...btnGhost, marginTop: 10 }} onClick={onClose}>done for now</button>
           </>
         )}
 
-        {stage === "mode" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            {camError && <div style={{ background: "rgba(224,122,63,0.15)", border: "1px solid var(--ember)", borderRadius: 10, padding: "9px 12px", fontSize: 13 }}>{camError}</div>}
-            <button style={{ ...card, textAlign: "left", cursor: "pointer", fontFamily: "inherit" }} onClick={() => { setCamError(null); setStage("live"); }}>
-              <div style={{ fontFamily: "var(--display)", fontSize: 18, fontWeight: 700 }}>🎥 Active camera scan</div>
-              <div style={{ fontSize: 13, color: "var(--muted)", lineHeight: 1.5 }}>Point the camera straight down at the pot on a plain contrasting surface. The outline is detected live — capture when it hugs the pot.</div>
-            </button>
-            <button style={{ ...card, textAlign: "left", cursor: "pointer", fontFamily: "inherit" }} onClick={() => fileRef.current.click()}>
-              <div style={{ fontFamily: "var(--display)", fontSize: 18, fontWeight: 700 }}>✏️ Photo + trace by hand</div>
-              <div style={{ fontSize: 13, color: "var(--muted)", lineHeight: 1.5 }}>Take a top-down photo, then draw the pot's outline with your finger. Works for any shape — figure-8s, ovals, slab boxes.</div>
-            </button>
-            <div style={{ fontSize: 12.5, color: "var(--muted)", lineHeight: 1.5 }}>
-              No reference card needed — you'll set the size after capturing the shape. For the most precise size, you can still put a credit card beside the pot.
-            </div>
-          </div>
-        )}
 
-        {stage === "live" && (
-          <>
-            {banner("Live outline detection", contourNorm
-              ? "Capture when the outline hugs the pot. The AI tidies it up after capture."
-              : aiReady !== false
-                ? "Hold the phone level above the pot. No outline yet? Capture anyway and tap the pot."
-                : "Hold the phone level above the pot, on a plain surface. Looking for it…")}
-            <div style={{ position: "relative", borderRadius: 14, overflow: "hidden", border: "1.5px solid var(--line)" }}>
-              <video ref={videoRef} playsInline muted style={{ width: "100%", display: "block" }} />
-              <canvas ref={maskRef} style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }} />
-              <svg style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }} viewBox="0 0 100 100" preserveAspectRatio="none">
-                {contourNorm && <polygon points={contourNorm.map((p) => `${p.x * 100},${p.y * 100}`).join(" ")} fill="rgba(62,107,98,0.25)" stroke="#3E6B62" strokeWidth={3} vectorEffect="non-scaling-stroke" />}
-              </svg>
-            </div>
-            <div style={{ marginTop: 10 }}>
-              <label style={{ ...labelStyle }}>
-                <span style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span>Sensitivity</span>
-                  <span style={{ textTransform: "none", letterSpacing: 0 }}>fewer ← → more</span>
-                </span>
-                <input type="range" min={25} max={90} value={sens} onChange={(e) => setSens(+e.target.value)} />
-              </label>
-              <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4, lineHeight: 1.5 }}>
-                Shadow included in the outline? Slide left. Part of the pot missing? Slide right.
-              </div>
-            </div>
-            <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 10, flexWrap: "wrap" }}>
-              <button style={{ ...btnPrimary, opacity: contourNorm || aiReady !== false ? 1 : 0.5 }} disabled={!contourNorm && aiReady === false}
-                onClick={captureLive}>{contourNorm || aiReady === false ? "📸 Capture outline" : "📸 Capture, then tap the pot"}</button>
-              <button style={{ ...btnGhost, ...(maskView ? { background: "var(--glaze)", color: "#fff", borderColor: "var(--glaze)" } : {}) }}
-                onClick={() => setMaskView(!maskView)}>👁 mask view</button>
-              <button style={btnGhost} onClick={() => setStage("mode")}>back</button>
-            </div>
-          </>
-        )}
 
         {stage === "trace" && photo && photoInfo && (
           <>
@@ -2410,7 +2267,7 @@ function ScanModal({ onClose, onSave, onDiscard, potCount = 0, lastHeight = null
             <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
               {ink && <button style={btnPrimary} onClick={goSize}>Use this shape →</button>}
               {ink && <button style={btnGhost} onClick={clearInk}>clear</button>}
-              <button style={btnGhost} onClick={() => (batchMode ? startCapture(batchMode) : (resetPot(), setStage("mode")))}>retake</button>
+              <button style={btnGhost} onClick={() => startCapture("trace")}>retake</button>
             </div>
           </>
         )}
@@ -3314,12 +3171,75 @@ function InsightsView({ firings, onLoadSample, onClearSample, onDelete, onGoPlan
   );
 }
 
+
+/* ---------------- floating bottom navigation ---------------- */
+const NAV_REST = "#8A7B6C";
+function NavIcon({ id, size = 24, sw = 1.25 }) {
+  const common = { width: size, height: size, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: sw, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true, focusable: "false" };
+  if (id === "pots") return <svg {...common}><path d="M9 4.2h6c.2 1 .9 1.4 1.8 1.8 2.3 1.1 3.7 3.5 3.7 6.4 0 3.7-2.7 6.2-6 6.9v1.1h-5v-1.1c-3.3-.7-6-3.2-6-6.9 0-2.9 1.4-5.3 3.7-6.4.9-.4 1.6-.8 1.8-1.8z"/></svg>;
+  if (id === "kiln") return <svg {...common}><path d="M2.5 2.5V20M2.5 2.5H20"/><path d="M2.5 5.0 h1.5M2.5 7.5 h.8M2.5 10.0 h1.5M2.5 12.5 h.8M2.5 15.0 h1.5M2.5 17.5 h.8M2.5 20.0 h1.5M5.0 2.5 v1.5M7.5 2.5 v.8M10.0 2.5 v1.5M12.5 2.5 v.8M15.0 2.5 v1.5M17.5 2.5 v.8M20.0 2.5 v1.5"/><path d="M21.04 16.43L17.03 20.44L11.37 20.44L7.36 16.43L7.36 10.77L11.37 6.76L17.03 6.76L21.04 10.77Z"/></svg>;
+  if (id === "plan") return <svg {...common}><path d="M20.78 15.64L15.64 20.78L8.36 20.78L3.22 15.64L3.22 8.36L8.36 3.22L15.64 3.22L20.78 8.36Z"/><circle cx="11.53" cy="12.94" r="2.25" fill="currentColor" fillOpacity=".16" stroke="currentColor" strokeOpacity=".5" strokeWidth="0.50"/><circle cx="13.35" cy="7.30" r="1.89" fill="currentColor" fillOpacity=".16" stroke="currentColor" strokeOpacity=".5" strokeWidth="0.42"/><circle cx="17.01" cy="13.95" r="1.60" fill="currentColor" fillOpacity=".16" stroke="currentColor" strokeOpacity=".5" strokeWidth="0.40"/><circle cx="6.66" cy="10.89" r="1.34" fill="currentColor" fillOpacity=".16" stroke="currentColor" strokeOpacity=".5" strokeWidth="0.40"/><circle cx="8.79" cy="7.41" r="1.16" fill="currentColor" fillOpacity=".16" stroke="currentColor" strokeOpacity=".5" strokeWidth="0.40"/><circle cx="6.37" cy="14.99" r="0.95" fill="currentColor" fillOpacity=".16" stroke="currentColor" strokeOpacity=".5" strokeWidth="0.40"/><circle cx="12.73" cy="18.24" r="0.80" fill="currentColor" fillOpacity=".16" stroke="currentColor" strokeOpacity=".5" strokeWidth="0.40"/><circle cx="9.63" cy="17.38" r="0.65" fill="currentColor" fillOpacity=".16" stroke="currentColor" strokeOpacity=".5" strokeWidth="0.40"/><circle cx="16.47" cy="9.77" r="0.55" fill="currentColor" fillOpacity=".16" stroke="currentColor" strokeOpacity=".5" strokeWidth="0.40"/><circle cx="15.47" cy="17.56" r="0.45" fill="currentColor" fillOpacity=".16" stroke="currentColor" strokeOpacity=".5" strokeWidth="0.40"/></svg>;
+  if (id === "insights") return <svg {...common}><path d="M4 20h16"/><rect x="5.5" y="13" width="3" height="7" rx="1"/><rect x="10.5" y="9" width="3" height="11" rx="1"/><rect x="15.5" y="4.5" width="3" height="15.5" rx="1"/></svg>;
+  return (
+    <svg {...common}><path d="M4 8.5a2 2 0 0 1 2-2h2l1.5-2h5l1.5 2h2a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z" /><circle cx="12" cy="12.75" r="3.25" /></svg>
+  );
+}
+
+/* Five tabs, the middle one is the raised Scan button. Every tab is as tall as the bar
+   (68 px) and the icon + label stack sits dead centre, 12 px clear above and below. */
+function BottomNav({ tab, onTab, onScan, potCount }) {
+  const tabs = [["pots", "Pots"], ["kiln", "Kiln"], ["scan", "Scan"], ["plan", "Plan"], ["insights", "Insights"]];
+  const btn = { flex: 1, minWidth: 0, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 4, padding: 0, background: "transparent", border: "none", cursor: "pointer", fontFamily: "var(--body)", WebkitTapHighlightColor: "transparent" };
+  return (
+    <nav aria-label="Main" style={{ position: "fixed", left: "max(12px, env(safe-area-inset-left, 0px))", right: "max(12px, env(safe-area-inset-right, 0px))", bottom: "calc(18px + env(safe-area-inset-bottom, 0px))", maxWidth: 520, margin: "0 auto", height: 68, display: "flex", alignItems: "stretch", padding: "0 4px", background: "#FFFFFF", borderRadius: 24, boxShadow: "0 10px 28px rgba(43,34,28,0.18), 0 0 0 1px rgba(43,34,28,0.06)", zIndex: 45 }}>
+      {tabs.map(([id, label]) => {
+        if (id === "scan") {
+          return (
+            <button key={id} aria-label="Scan a pot" onClick={onScan} style={{ ...btn, color: "#2B221C" }}>
+              <span style={{ display: "flex", width: 60, height: 60, marginTop: -32, alignItems: "center", justifyContent: "center", borderRadius: 30, background: "#B54A24", color: "#fff", boxShadow: "0 6px 16px rgba(181,74,36,0.45), 0 0 0 4px #FFFFFF" }}>
+                <NavIcon id="scan" size={28} sw={1.5} />
+              </span>
+              <span style={{ fontSize: 12, lineHeight: "12px", fontWeight: 700 }}>{label}</span>
+            </button>
+          );
+        }
+        const on = tab === id;
+        return (
+          <button key={id} onClick={() => onTab(id)} aria-current={on ? "page" : undefined} style={{ ...btn, position: "relative", color: on ? "#2B221C" : NAV_REST }}>
+            {/* the colour shape sits behind the whole icon + label; the button itself stays full bar height for tapping */}
+            <span aria-hidden="true" style={{ position: "absolute", top: 6, bottom: 6, left: 2, right: 2, borderRadius: 18, background: on ? "#F1DED3" : "transparent", transition: "background 120ms" }} />
+            <span style={{ position: "relative", display: "flex", width: 40, height: 28, alignItems: "center", justifyContent: "center" }}>
+              <NavIcon id={id} sw={on ? 1.5 : 1.25} />
+              {id === "pots" && potCount > 0 && (
+                <span aria-label={`${potCount} pots`} style={{ position: "absolute", top: -4, right: -2, minWidth: 16, height: 16, padding: "0 4px", borderRadius: 8, background: "#B54A24", color: "#fff", fontSize: 10, lineHeight: "16px", fontWeight: 700, textAlign: "center" }}>{potCount > 99 ? "99+" : potCount}</span>
+              )}
+            </span>
+            <span style={{ position: "relative", fontSize: 12, lineHeight: "12px", fontWeight: on ? 700 : 500 }}>{label}</span>
+          </button>
+        );
+      })}
+    </nav>
+  );
+}
+
+/* The Kiln Capture logo: an open octagon (the kiln seen from above) around the wordmark.
+   Drawn in the page's ink colour; the stroke and text follow `currentColor`. */
+function KilnLogo({ height = 64 }) {
+  return (
+    <svg role="img" aria-label="Kiln Capture" viewBox="38 38 332 212" height={height} style={{ display: "block", color: "var(--ink)", flexShrink: 0, maxWidth: "62vw" }}>
+      <path d="M218 100 L168 48 H98 L48 98 V168 L98 218" fill="none" stroke="currentColor" strokeWidth="7" strokeLinecap="butt" strokeLinejoin="miter" />
+      <text x="104" y="152" fill="currentColor" fontFamily="var(--body)" fontWeight="700" fontSize="60">Kiln</text>
+      <text x="104" y="234" fill="currentColor" fontFamily="var(--body)" fontWeight="700" fontSize="62">Capture</text>
+    </svg>
+  );
+}
+
 export default function KilnLoadingPlanner() {
   const [tab, setTab] = useState("pots");
   const [pots, setPots] = useState([]);
   const [scanOpen, setScanOpen] = useState(false);
   const [lastScale, setLastScale] = useState(null); // for "same as last pot" sizing
-  const [batchMode, setBatchMode] = useState(null); // "live" | "trace", fixed by the first scanned pot
+  const [batchMode, setBatchMode] = useState("trace"); // photo + trace is the only capture mode
   const [pendingPhoto, setPendingPhoto] = useState(null); // photo taken from the pots page, handed to the scan window
   const [sizeLock, setSizeLock] = useState(null); // "card" | "last": sizing method carried over between pots
   const [lastHeight, setLastHeight] = useState(null); // prefill for the next pot in a batch
@@ -3527,6 +3447,12 @@ export default function KilnLoadingPlanner() {
       </span>
     );
 
+  // the nav's Scan button: same behaviour as the big Scan button on the Pots tab
+  const startScan = () => {
+    setTab("pots");
+    scanFileRef.current?.click();
+  };
+
   const sectionTitle = (t) => <div style={{ fontFamily: "var(--display)", fontSize: 17, fontWeight: 700 }}>{t}</div>;
 
   return (
@@ -3540,6 +3466,7 @@ export default function KilnLoadingPlanner() {
           --line: #D8C9B2; --muted: #7A6B5C; --glaze: #3E6B62; --warn-bg: #FBE3D6;
           --display: 'Fraunces', serif; --body: 'Albert Sans', sans-serif;
         }
+        html { overflow-y: scroll; scrollbar-gutter: stable; }
         * { box-sizing: border-box; }
         button:active { transform: translateY(1px); }
         button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible { outline: 3px solid var(--ember); outline-offset: 2px; }
@@ -3547,73 +3474,35 @@ export default function KilnLoadingPlanner() {
         details > summary::-webkit-details-marker { display: none; }
         @keyframes kl-spin { to { transform: rotate(360deg); } }
         .kl-spin { animation: kl-spin 0.9s linear infinite; }
+        @media (max-width: 560px) { .kl-tag { display: none; } }
         @media (prefers-reduced-motion: reduce) { * { transition: none !important; } .kl-spin { animation-duration: 3s; } }
       ` }} />
 
       <header style={{ padding: "26px 18px 14px", maxWidth: 760, margin: "0 auto" }}>
-        <div style={{ display: "flex", alignItems: "baseline", gap: 10 }}>
-          <div style={{ width: 34, height: 34, borderRadius: "50% 50% 8px 8px", background: "linear-gradient(160deg, var(--ember), var(--clay))", border: "2px solid var(--ink)", flexShrink: 0 }} />
-          <h1 style={{ fontFamily: "var(--display)", fontWeight: 900, fontSize: "clamp(26px, 6vw, 38px)", margin: 0, letterSpacing: "-0.02em" }}>Kiln Loader</h1>
-          <span style={{ fontSize: 12, color: "var(--muted)", letterSpacing: "0.14em", textTransform: "uppercase" }}>pack · stack · fire</span>
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <KilnLogo height={64} />
           <button onClick={toggleHaptics} aria-pressed={haptics} data-haptic="off" title={haptics ? "Vibration on taps: on" : "Vibration on taps: off"}
             style={{ marginLeft: "auto", alignSelf: "center", flexShrink: 0, minHeight: 36, padding: "6px 10px", borderRadius: 10, border: "1.5px solid var(--line)", background: haptics ? "#fff" : "transparent", color: haptics ? "var(--ink)" : "var(--muted)", fontFamily: "inherit", fontSize: 12.5, fontWeight: 600, cursor: "pointer", whiteSpace: "nowrap" }}>
             {haptics ? "〰 Haptics on" : "Haptics off"}
           </button>
         </div>
-        <nav style={{ display: "flex", gap: 6, marginTop: 16, background: "#EDE1CE", padding: 5, borderRadius: 14, border: "1.5px solid var(--line)" }}>
-          {[["pots", `Pots (${pots.length})`], ["kiln", kiln ? "Kiln ✓" : "Kiln"], ["plan", "Load plan"], ["insights", "Insights"]].map(([id, label]) => (
-            <button key={id} onClick={() => setTab(id)} aria-current={tab === id ? "page" : undefined} style={{
-              flex: 1, padding: "10px 4px", borderRadius: 10, border: "none", cursor: "pointer", whiteSpace: "nowrap",
-              fontFamily: "var(--body)", fontWeight: 700, fontSize: 13.5,
-              background: tab === id ? "var(--ink)" : "transparent",
-              color: tab === id ? "var(--bisque)" : "var(--ink)",
-            }}>{label}</button>
-          ))}
-        </nav>
       </header>
 
-      <main style={{ maxWidth: 760, margin: "0 auto", padding: "6px 18px 150px" }}>
+      <main style={{ maxWidth: 760, margin: "0 auto", padding: "6px 18px 210px" }}>
 
         {/* ============ POTS TAB ============ */}
         {tab === "pots" && (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            {/* In a trace batch this button opens the camera itself (a browser only allows
-                that straight from a tap), then the scan window opens with the photo ready. */}
-            <input ref={scanFileRef} type="file" accept="image/*" capture="environment" style={{ display: "none" }}
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                e.target.value = "";
-                if (!f) return;
-                const reader = new FileReader();
-                reader.onload = () => { setPendingPhoto(reader.result); setScanOpen(true); };
-                reader.readAsDataURL(f);
-              }} />
             <div>
               <button style={{ ...btnPrimary, width: "100%", padding: "15px 20px", fontSize: 16 }}
-                onClick={() => (batchMode === "trace" ? scanFileRef.current.click() : setScanOpen(true))}>
-                {batchMode === "trace" ? "📷 Photograph the next pot" : batchMode === "live" ? "🎥 Scan the next pot" : "📷 Scan a pot"}
+                onClick={() => scanFileRef.current.click()}>
+                {pots.length > 0 ? "📷 Photograph the next pot" : "📷 Scan a pot"}
               </button>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginTop: 7, fontSize: 12, color: "var(--muted)", flexWrap: "wrap" }}>
                 <button onClick={() => setShowManual(!showManual)} aria-expanded={showManual}
                   style={{ background: "none", border: "none", padding: "6px 0", color: "var(--glaze)", fontWeight: 700, cursor: "pointer", fontFamily: "inherit", fontSize: 13 }}>
                   {showManual ? "− Hide size form" : "+ Add by size instead"}
                 </button>
-                {batchMode && (
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <span>Batch mode</span>
-                    <span role="group" aria-label="Batch capture mode" style={{ display: "inline-flex", border: "1px solid var(--line)", borderRadius: 14, overflow: "hidden", background: "#fff" }}>
-                      {[["live", "🎥 Live"], ["trace", "✏️ Trace"]].map(([m, label]) => {
-                        const on = batchMode === m;
-                        return (
-                          <button key={m} aria-pressed={on} onClick={() => setBatchMode(m)} style={{
-                            border: "none", padding: "4px 10px", fontSize: 12, fontFamily: "inherit", cursor: on ? "default" : "pointer",
-                            background: on ? "var(--ink)" : "transparent", color: on ? "var(--bisque)" : "var(--muted)", fontWeight: on ? 700 : 400,
-                          }}>{label}</button>
-                        );
-                      })}
-                    </span>
-                  </span>
-                )}
               </div>
             </div>
 
@@ -3969,16 +3858,27 @@ export default function KilnLoadingPlanner() {
         )}
       </main>
 
-      {/* floating action bar */}
+      {/* camera input for trace batches: lives here so the nav's Scan button works from every tab */}
+      <input ref={scanFileRef} type="file" accept="image/*" capture="environment" style={{ display: "none" }}
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = "";
+          if (!f) return;
+          const reader = new FileReader();
+          reader.onload = () => { setPendingPhoto(reader.result); setScanOpen(true); };
+          reader.readAsDataURL(f);
+        }} />
+
+      {/* floating action bar: sits just above the nav */}
       {fab && (
-        <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, display: "flex", justifyContent: "center", padding: "24px 16px calc(18px + env(safe-area-inset-bottom, 0px))", pointerEvents: "none", background: "linear-gradient(transparent, rgba(246,239,230,0.96) 45%)", zIndex: 40 }}>
+        <div style={{ position: "fixed", bottom: "calc(98px + env(safe-area-inset-bottom, 0px))", left: 0, right: 0, display: "flex", justifyContent: "center", padding: "0 16px", pointerEvents: "none", zIndex: 40 }}>
           <div style={{ pointerEvents: "auto" }}>{fab}</div>
         </div>
       )}
 
       {/* toast with undo: mistakes are cheap to reverse */}
       {toast && (
-        <div role="status" style={{ position: "fixed", left: "50%", transform: "translateX(-50%)", bottom: "calc(92px + env(safe-area-inset-bottom, 0px))", zIndex: 70,
+        <div role="status" style={{ position: "fixed", left: "50%", transform: "translateX(-50%)", bottom: "calc(176px + env(safe-area-inset-bottom, 0px))", zIndex: 70,
           display: "flex", alignItems: "center", gap: 14, background: "var(--ink)", color: "var(--bisque)", borderRadius: 12, padding: "10px 14px",
           boxShadow: "0 8px 24px rgba(43,34,28,0.35)", fontSize: 14, maxWidth: "calc(100% - 32px)" }}>
           <span>{toast.text}</span>
@@ -3989,6 +3889,8 @@ export default function KilnLoadingPlanner() {
           )}
         </div>
       )}
+
+      <BottomNav tab={tab} onTab={setTab} onScan={startScan} potCount={pots.length} />
 
       {scanOpen && <ScanModal
         onClose={() => { setScanOpen(false); setPendingPhoto(null); }}
