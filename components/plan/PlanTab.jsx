@@ -1,0 +1,69 @@
+import { LeftOutNotice } from "@/components/plan/LeftOutNotice";
+import { LoadingRules } from "@/components/plan/LoadingRules";
+import { PlanProgress } from "@/components/plan/PlanProgress";
+import { PlanSummary } from "@/components/plan/PlanSummary";
+import { RecentFirings } from "@/components/plan/RecentFirings";
+import { ShelfStep } from "@/components/plan/ShelfStep";
+import { TextLinkButton } from "@/components/ui/TextLinkButton";
+import { card } from "@/components/ui/styles";
+import { layerAllPots } from "@/lib/packing/planLoad";
+
+export function PlanTab({
+  kiln, potCount, plan, loaded, onToggleLoaded, allLoaded,
+  gap, onGapChange, headroom, onHeadroomChange, halfShelves, firingLog, onGoTab,
+}) {
+  const { result, planning, optimising, squeezeInfo, stopOptimising } = plan;
+  const shelfArea = kiln ? (kiln.shape === "round" ? Math.PI * (kiln.dia / 2) ** 2 : kiln.w * kiln.d) : 1;
+  const placedCount = result ? result.layers.reduce((n, l) => n + layerAllPots(l).length, 0) : 0;
+  const leftOut = result ? [...result.overflow.flatMap((l) => layerAllPots(l)), ...result.unplaceable] : [];
+  const realFirings = firingLog.filter((f) => !f.sample);
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      {!kiln && (
+        <div style={{ ...card, textAlign: "center", color: "var(--muted)" }}>
+          Choose a kiln first. <TextLinkButton onClick={() => onGoTab("kiln")}>Go to Kiln →</TextLinkButton>
+        </div>
+      )}
+      {kiln && potCount === 0 && (
+        <div style={{ ...card, textAlign: "center", color: "var(--muted)" }}>
+          Add some pots first. <TextLinkButton onClick={() => onGoTab("pots")}>Go to Pots →</TextLinkButton>
+        </div>
+      )}
+
+      {(planning || optimising) && (
+        <PlanProgress planning={planning} optimising={optimising} hasResult={!!result} potCount={potCount} squeezeInfo={squeezeInfo} onStop={stopOptimising} />
+      )}
+      {result && (
+        <div aria-busy={planning || optimising} style={{ display: "flex", flexDirection: "column", gap: 14, opacity: planning ? 0.4 : optimising ? 0.7 : 1, transition: "opacity 0.2s", pointerEvents: planning || optimising ? "none" : undefined }}>
+          {leftOut.length > 0 && <LeftOutNotice leftOut={leftOut} result={result} halfShelves={halfShelves} />}
+
+          <PlanSummary result={result} kiln={kiln} potCount={potCount} placedCount={placedCount} loadedCount={loaded.size} allLoaded={allLoaded} />
+
+          {/* shelves as loading steps, bottom first */}
+          {result.layers.map((planned, i) => (
+            <ShelfStep key={i} planned={planned} index={i} total={result.layers.length} kiln={kiln} headroom={result.headroom}
+              shelfArea={shelfArea} isDone={loaded.has(i)} onToggle={() => onToggleLoaded(i)} />
+          ))}
+
+          {allLoaded && (
+            <div style={{ ...card, borderColor: "var(--glaze)", textAlign: "center" }}>
+              <div style={{ fontFamily: "var(--display)", fontSize: 18, fontWeight: 700 }}>Kiln loaded 🎉</div>
+              <div style={{ fontSize: 13, color: "var(--muted)" }}>Log the firing below to add today&apos;s date to every pot&apos;s history.</div>
+            </div>
+          )}
+
+          <p style={{ fontSize: 12, color: "var(--muted)", textAlign: "center", lineHeight: 1.6, margin: 0 }}>
+            ▪ black squares are 1″ × 1″ posts{halfShelves && <> · <span style={{ color: "var(--glaze)" }}>▪ teal squares hold the ½ shelf</span></>}
+            {halfShelves && <><br />Split shelves: load the dashed pots first, then the ½ shelf and the pots on it.</>}
+            <br />Turn each piece to match the drawing.
+          </p>
+
+          <LoadingRules gap={gap} onGapChange={onGapChange} headroom={headroom} onHeadroomChange={onHeadroomChange} />
+
+          {realFirings.length > 0 && <RecentFirings firings={realFirings} onSeeAll={() => onGoTab("insights")} />}
+        </div>
+      )}
+    </div>
+  );
+}
