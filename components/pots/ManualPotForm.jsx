@@ -1,3 +1,4 @@
+import { DecimalField } from "@/components/ui/DecimalField";
 import { Txt } from "@/components/ui/Txt";
 import { btnGhost, card, inputStyle, labelStyle } from "@/components/ui/styles";
 
@@ -27,8 +28,8 @@ export function ManualPotForm({ value: manual, onChange, onAdd }) {
           <label key={k} style={labelStyle}>
             {label}
             <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <input type="number" inputMode="decimal" step={0.1} min={0} value={manual[k]} placeholder="cm"
-                onChange={(e) => onChange({ ...manual, [k]: e.target.value })} style={{ ...inputStyle, width: 74 }} />
+              <DecimalField value={manual[k]} placeholder="cm" aria-label={`${label} in cm`}
+                onChange={(v) => onChange({ ...manual, [k]: v })} style={{ width: 74 }} />
             </span>
           </label>
         ))}

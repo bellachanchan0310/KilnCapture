@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { FullnessWarning } from "@/components/plan/FullnessWarning";
 import { KilnViewer3D } from "@/components/plan/KilnViewer3D";
 import { LeftOutNotice } from "@/components/plan/LeftOutNotice";
 import { LoadingRules } from "@/components/plan/LoadingRules";
@@ -11,6 +12,7 @@ import { ShelfStep } from "@/components/plan/ShelfStep";
 import { Segmented } from "@/components/ui/Segmented";
 import { TextLinkButton } from "@/components/ui/TextLinkButton";
 import { card } from "@/components/ui/styles";
+import { kilnFullness } from "@/lib/fullness";
 import { kilnGeom } from "@/lib/kilnGeometry";
 import { layerAllPots } from "@/lib/packing/planLoad";
 
@@ -44,6 +46,8 @@ export function PlanTab({
       {result && (
         <div aria-busy={planning || optimising} style={{ display: "flex", flexDirection: "column", gap: 14, opacity: planning ? 0.4 : optimising ? 0.7 : 1, transition: "opacity 0.2s", pointerEvents: planning || optimising ? "none" : undefined }}>
           {leftOut.length > 0 && <LeftOutNotice leftOut={leftOut} result={result} halfShelves={halfShelves} />}
+
+          {!planning && <FullnessWarning info={kilnFullness(result, kiln)} />}
 
           <PlanSummary result={result} kiln={kiln} potCount={potCount} placedCount={placedCount} loadedCount={loaded.size} allLoaded={allLoaded} />
 
