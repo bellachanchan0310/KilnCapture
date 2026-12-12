@@ -150,6 +150,7 @@ export default function KilnLoadingPlanner() {
             loaded={loaded} onToggleLoaded={toggleLoaded} allLoaded={allLoaded}
             gap={gap} onGapChange={setGap} headroom={headroom} onHeadroomChange={setHeadroom}
             halfShelves={halfShelves} firingLog={firingLog} onGoTab={setTab}
+            onAddPots={(list) => { list.forEach(addPot); showToast(`${plural(list.length, "pot")} added to “To fire”`); setPotsPage("current"); }}
           />
         )}
         {tab === "insights" && (
