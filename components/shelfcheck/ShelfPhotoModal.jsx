@@ -7,7 +7,8 @@ import { btnGhost, btnPrimary, card } from "@/components/ui/styles";
 import { describeFp } from "@/lib/geometry/footprint";
 import { plural } from "@/lib/format";
 import { currentLayout, potsFromPhoto, rearranged } from "@/lib/shelfCheck";
-import { detectPots, fitKilnOutline, inPoly, loadWorkCanvas, potAt, ringPoints } from "@/lib/vision/shelfPhoto";
+import { insideOutline, makeOutline } from "@/lib/vision/kilnOutline";
+import { detectPots, fitKilnOutline, inPoly, loadWorkCanvas, potAt, ringPoints, snapToWall } from "@/lib/vision/shelfPhoto";
 
 /* ---------------- Check a loaded shelf from a photo ----------------
    Photo straight down into the kiln -> find the wall -> find the pots -> how the shelf is
@@ -24,7 +25,8 @@ export function ShelfPhotoModal({ kiln, gap, onClose, onAddPots }) {
   const work = useRef(null); // { canvas, w, h }
   const [photo, setPhoto] = useState(null); // { url, w, h } in work pixels
   const [stage, setStage] = useState("pick"); // pick | wall | finding | pots | working | result
-  const [outline, setOutline] = useState(null);
+  const [outline, setOutline] = useState(null); // the wall: a kiln outline in perspective
+  const [fit, setFit] = useState(null); // { rings, index, strength }: the walls the finder saw
   const [regions, setRegions] = useState([]);
   const [progress, setProgress] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -45,21 +47,29 @@ export function ShelfPhotoModal({ kiln, gap, onClose, onAddPots }) {
       const wc = await loadWorkCanvas(url);
       work.current = wc;
       setPhoto({ url: wc.canvas.toDataURL("image/jpeg", 0.9), w: wc.w, h: wc.h });
+      setRegions([]); setResult(null); setOutline(null);
+      setStage("seeking");
       await new Promise((r) => setTimeout(r, 30)); // show the photo before the fit runs
-      setOutline(fitKilnOutline(wc.canvas, sides));
-      setRegions([]); setResult(null);
+      const wall = await fitKilnOutline(wc.canvas, sides);
+      if (wall) { setFit({ rings: wall.rings, index: wall.index, strength: wall.strength }); setOutline(wall.outline); }
+      else { // nothing like a wall: start from a middle-sized outline to drag into place
+        const R = 0.35 * Math.min(wc.w, wc.h);
+        setFit(null);
+        setOutline(makeOutline([{ x: wc.w / 2 + R, y: wc.h / 2 }, { x: wc.w / 2, y: wc.h / 2 + R }, { x: wc.w / 2 - R, y: wc.h / 2 }, { x: wc.w / 2, y: wc.h / 2 - R }], sides));
+      }
       setStage("wall");
     } catch {
       setError("That photo could not be opened. Try another one.");
+      setStage("pick");
     } finally { setBusy(false); }
   };
 
   const findPots = async () => {
     setStage("finding"); setProgress(0); setError(null);
     try {
-      const found = await detectPots(work.current.canvas, outline, sides, { onProgress: (d, t) => setProgress(d / t) });
+      const found = await detectPots(work.current.canvas, outline, { onProgress: (d, t) => setProgress(d / t) });
       // numbered in reading order: row by row, left to right
-      const row = outline.R * 0.4;
+      const row = outline.R * 0.4; // R: the outline's average size, in photo pixels
       setRegions([...found].sort((a, b) => Math.round(a.cy / row) - Math.round(b.cy / row) || a.cx - b.cx));
       setStage("pots");
     } catch {
@@ -77,8 +87,8 @@ export function ShelfPhotoModal({ kiln, gap, onClose, onAddPots }) {
     return { x: p.x, y: p.y };
   };
 
-  // wall stage: drag the middle to move the outline, the corner dot to size and turn it
-  const corner = outline && ringPoints(outline, sides, 4)[0];
+  // wall stage: four handles, one on each side of the wall (right, front, left, back), each
+  // dragged on its own so the outline follows the perspective; the middle dot moves it all
   const onDown = (what) => (e) => {
     e.preventDefault(); e.stopPropagation();
     e.currentTarget.setPointerCapture?.(e.pointerId);
@@ -87,14 +97,21 @@ export function ShelfPhotoModal({ kiln, gap, onClose, onAddPots }) {
   const onMove = (e) => {
     const d = drag.current;
     if (!d) return;
-    const p = toPhoto(e);
-    if (d.what === "move") setOutline({ ...d.o, cx: d.o.cx + p.x - d.start.x, cy: d.o.cy + p.y - d.start.y });
-    else {
-      const base = Math.PI / 2 + (sides ? Math.PI / sides : 0);
-      setOutline({ ...d.o, R: Math.max(20, Math.hypot(p.x - d.o.cx, p.y - d.o.cy)), rot: sides ? Math.atan2(p.y - d.o.cy, p.x - d.o.cx) - base : 0 });
-    }
+    const p = toPhoto(e), dx = p.x - d.start.x, dy = p.y - d.start.y;
+    const q = d.o.q.map((h, i) => (d.what === "move" || d.what === i ? { x: h.x + dx, y: h.y + dy } : h));
+    const o = makeOutline(q, sides);
+    if (o) setOutline(o); // handles dragged across each other have no outline: keep the last one
   };
   const onUp = () => { drag.current = null; };
+  const snap = () => {
+    setBusy(true);
+    setTimeout(() => { try { setOutline(snapToWall(work.current.canvas, outline)); } finally { setBusy(false); } }, 20);
+  };
+  const otherRing = (step) => {
+    const index = fit.index + step;
+    setFit({ ...fit, index });
+    setOutline(fit.rings[index]);
+  };
 
   // pots stage: tap a pot to take it away, tap an empty spot to look for a pot there
   const onTapPhoto = async (e) => {
@@ -102,10 +119,10 @@ export function ShelfPhotoModal({ kiln, gap, onClose, onAddPots }) {
     const p = toPhoto(e);
     const hit = regions.findIndex((r) => inPoly(r.pts, p.x, p.y));
     if (hit >= 0) { setRegions((rs) => rs.filter((_, i) => i !== hit)); return; }
-    if (!inPoly(ringPoints(outline, sides), p.x, p.y)) return;
+    if (!insideOutline(outline, p)) return;
     setBusy(true); setError(null);
     try {
-      const r = await potAt(work.current.canvas, p, outline, sides);
+      const r = await potAt(work.current.canvas, p, outline);
       if (r) setRegions((rs) => [...rs, r]);
       else setError("No pot found there. Tap the middle of the pot.");
     } catch { setError("The pot finder could not start on this device."); }
@@ -127,7 +144,7 @@ export function ShelfPhotoModal({ kiln, gap, onClose, onAddPots }) {
     return () => window.removeEventListener("keydown", k);
   }, [onClose]);
 
-  const ring = outline && ringPoints(outline, sides);
+  const ring = outline && ringPoints(outline);
   const photoView = photo && (
     <svg ref={svgRef} viewBox={`0 0 ${photo.w} ${photo.h}`} aria-label="Your shelf photo"
       style={{ width: "100%", maxHeight: "58vh", display: "block", borderRadius: 14, background: "#2b221c", touchAction: stage === "wall" ? "none" : "manipulation" }}
@@ -137,8 +154,11 @@ export function ShelfPhotoModal({ kiln, gap, onClose, onAddPots }) {
       {stage === "wall" && outline && (
         <>
           <polygon points={ptsAttr(ring)} fill="rgba(255,90,54,0.08)" onPointerDown={onDown("move")} style={{ cursor: "move" }} />
-          <circle cx={outline.cx} cy={outline.cy} r={16} fill="#ff5a36" stroke="#fff" strokeWidth={3} onPointerDown={onDown("move")} style={{ cursor: "move" }} />
-          <circle cx={corner.x} cy={corner.y} r={18} fill="#fff" stroke="#ff5a36" strokeWidth={5} onPointerDown={onDown("size")} style={{ cursor: "nwse-resize" }} aria-label="Resize and turn" />
+          <circle cx={outline.cx} cy={outline.cy} r={16} fill="#ff5a36" stroke="#fff" strokeWidth={3} onPointerDown={onDown("move")} style={{ cursor: "move" }} aria-label="Move the outline" />
+          {outline.q.map((h, i) => (
+            <circle key={i} cx={h.x} cy={h.y} r={18} fill="#fff" stroke="#ff5a36" strokeWidth={5} onPointerDown={onDown(i)}
+              style={{ cursor: "grab" }} aria-label={`Wall handle ${["right", "front", "left", "back"][i]}`} />
+          ))}
         </>
       )}
       {(stage === "pots" || stage === "working" || stage === "result") && regions.map((r, i) => (
@@ -177,12 +197,25 @@ export function ShelfPhotoModal({ kiln, gap, onClose, onAddPots }) {
 
         {photoView}
 
+        {stage === "seeking" && <div aria-live="polite" style={{ fontSize: 14 }}>Finding the kiln wall…</div>}
+
         {stage === "wall" && (
           <>
             <p style={{ margin: 0, fontSize: 14, lineHeight: 1.5 }}>
-              The red outline should sit on the kiln wall <b>just above the shelf</b>. If it doesn’t, drag the red dot to move it and the white dot to size and turn it.
-              {outline.strength < 0.6 && <span style={{ color: "#8f3a1c" }}> The wall was hard to see in this photo, so check it carefully.</span>}
+              The red outline should sit on the kiln wall <b>just above the shelf</b>, all the way round. If it doesn’t,
+              drag the four white dots onto the wall (each one moves its own side, so the outline can lean with the camera),
+              or the red dot to move it all, then tap <b>Snap to wall</b> to fit it to the edge exactly.
+              {(!fit || fit.strength < 0.6) && <span style={{ color: "#8f3a1c" }}> The wall was hard to see in this photo, so check it carefully.</span>}
             </p>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button style={btnGhost} disabled={busy} onClick={snap}>{busy ? "Snapping…" : "✨ Snap to wall"}</button>
+              {fit && fit.rings.length > 1 && (
+                <>
+                  <button style={btnGhost} disabled={busy || fit.index === 0} onClick={() => otherRing(-1)} aria-label="Smaller ring">− Smaller ring</button>
+                  <button style={btnGhost} disabled={busy || fit.index === fit.rings.length - 1} onClick={() => otherRing(1)} aria-label="Bigger ring">+ Bigger ring</button>
+                </>
+              )}
+            </div>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               <button style={btnPrimary} onClick={findPots}>Wall looks right → find the pots</button>
               <button style={btnGhost} onClick={() => fileRef.current.click()}>Use another photo</button>
