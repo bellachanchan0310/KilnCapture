@@ -1,22 +1,26 @@
 "use client";
 
 import { useState } from "react";
+import { FullnessWarning } from "@/components/plan/FullnessWarning";
 import { KilnViewer3D } from "@/components/plan/KilnViewer3D";
 import { LeftOutNotice } from "@/components/plan/LeftOutNotice";
 import { LoadingRules } from "@/components/plan/LoadingRules";
 import { PlanProgress } from "@/components/plan/PlanProgress";
 import { PlanSummary } from "@/components/plan/PlanSummary";
 import { RecentFirings } from "@/components/plan/RecentFirings";
+import { ShelfPhotoModal } from "@/components/shelfcheck/ShelfPhotoModal";
 import { ShelfStep } from "@/components/plan/ShelfStep";
 import { Segmented } from "@/components/ui/Segmented";
 import { TextLinkButton } from "@/components/ui/TextLinkButton";
 import { card } from "@/components/ui/styles";
+import { kilnFullness } from "@/lib/fullness";
 import { kilnGeom } from "@/lib/kilnGeometry";
+import { photoSupported } from "@/lib/shelfCheck";
 import { layerAllPots } from "@/lib/packing/planLoad";
 
 export function PlanTab({
   kiln, potCount, plan, loaded, onToggleLoaded, allLoaded,
-  gap, onGapChange, headroom, onHeadroomChange, halfShelves, firingLog, onGoTab,
+  gap, onGapChange, headroom, onHeadroomChange, halfShelves, firingLog, onGoTab, onAddPots,
 }) {
   const { result, planning, optimising, squeezeInfo, stopOptimising } = plan;
   const shelfArea = kiln ? (kilnGeom(kiln).shelfArea) : 1;
@@ -24,6 +28,7 @@ export function PlanTab({
   const leftOut = result ? [...result.overflow.flatMap((l) => layerAllPots(l)), ...result.unplaceable] : [];
   const realFirings = firingLog.filter((f) => !f.sample);
   const [view, setView] = useState("2d");
+  const [photoCheck, setPhotoCheck] = useState(false);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -31,6 +36,17 @@ export function PlanTab({
         <div style={{ ...card, textAlign: "center", color: "var(--muted)" }}>
           Choose a kiln first. <TextLinkButton onClick={() => onGoTab("kiln")}>Go to Kiln →</TextLinkButton>
         </div>
+      )}
+      {photoCheck && <ShelfPhotoModal kiln={kiln} gap={gap} onClose={() => setPhotoCheck(false)} onAddPots={onAddPots} />}
+      {photoSupported(kiln) && (
+        <button style={{ ...card, display: "flex", gap: 12, alignItems: "center", textAlign: "left", cursor: "pointer", font: "inherit", color: "inherit", padding: "12px 14px" }}
+          onClick={() => setPhotoCheck(true)}>
+          <span style={{ fontSize: 26 }} aria-hidden>📷</span>
+          <span>
+            <span style={{ display: "block", fontWeight: 700, fontSize: 15 }}>Check a loaded shelf</span>
+            <span style={{ display: "block", fontSize: 13, color: "var(--muted)" }}>Photograph a shelf you’ve loaded and see how much more would fit</span>
+          </span>
+        </button>
       )}
       {kiln && potCount === 0 && (
         <div style={{ ...card, textAlign: "center", color: "var(--muted)" }}>
@@ -44,6 +60,8 @@ export function PlanTab({
       {result && (
         <div aria-busy={planning || optimising} style={{ display: "flex", flexDirection: "column", gap: 14, opacity: planning ? 0.4 : optimising ? 0.7 : 1, transition: "opacity 0.2s", pointerEvents: planning || optimising ? "none" : undefined }}>
           {leftOut.length > 0 && <LeftOutNotice leftOut={leftOut} result={result} halfShelves={halfShelves} />}
+
+          {!planning && <FullnessWarning info={kilnFullness(result, kiln)} />}
 
           <PlanSummary result={result} kiln={kiln} potCount={potCount} placedCount={placedCount} loadedCount={loaded.size} allLoaded={allLoaded} />
 

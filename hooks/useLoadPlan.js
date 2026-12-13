@@ -1,14 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { layerAllPots, planLoad, planSteps } from "@/lib/packing/planLoad";
+import { isBetterPlan as isBetter, planLoad, planSteps } from "@/lib/packing/planLoad";
 import { shapeKey } from "@/lib/packing/shapeKey";
 
 // how hard the optimiser works per shelf, counted in steps (never in time, so every device agrees)
 const PLAN_EFFORT = 12;
 
-const placedCount = (r) => r.layers.reduce((n, l) => n + layerAllPots(l).length, 0);
-// more pots placed wins, then fewer shelves, then less height
-const isBetter = (a, b) => placedCount(a) !== placedCount(b) ? placedCount(a) > placedCount(b)
-  : a.layers.length !== b.layers.length ? a.layers.length < b.layers.length : a.usedHeight <= b.usedHeight;
 
 /**
  * Works out the load plan for the current pots and kiln.

@@ -32,6 +32,7 @@ import { useMyKilns } from "@/hooks/useMyKilns";
 import { usePots } from "@/hooks/usePots";
 import { useToast } from "@/hooks/useToast";
 import { firingRecord, newestFirst, sampleFirings } from "@/lib/firings";
+import { WARN_BELOW, kilnFullness } from "@/lib/fullness";
 import { plural, today } from "@/lib/format";
 import { layerAllPots } from "@/lib/packing/planLoad";
 import { planningKiln, shelfSettings } from "@/lib/shelves";
@@ -42,7 +43,9 @@ export default function KilnLoadingPlanner() {
   useButtonHaptics();
   const [haptics, toggleHaptics] = useHapticsSetting();
   const [firingLog, setFiringLog] = useFiringLog();
-  const { pots, groups, labeledPots, addPot, addCopy, removeCopy, updateGroup, removeGroup, markFired } = usePots(showToast);
+  const potStore = usePots(showToast);
+  const { pots, groups, labeledPots, addPot, addCopy, removeCopy, updateGroup, removeGroup } = potStore;
+  const [potsPage, setPotsPage] = useState("current"); // "To fire" or "Drafts & fired"
 
   // scanning
   const [scanOpen, setScanOpen] = useState(false);
@@ -85,9 +88,14 @@ export default function KilnLoadingPlanner() {
   const logFiring = () => {
     if (!result || !kiln) return;
     const ids = new Set(result.layers.flatMap((l) => layerAllPots(l).map((p) => p.id)));
-    markFired(ids, fireDate);
-    setFiringLog((log) => [firingRecord(result, kiln, fireDate, fireType), ...log].sort(newestFirst));
-    showToast(`${fireType} firing on ${fireDate} logged for ${plural(ids.size, "pot")}`, "See insights", () => setTab("insights"));
+    const record = firingRecord(result, kiln, fireDate, fireType);
+    potStore.fire(ids, { id: record.id, date: fireDate, type: fireType, kiln: kiln.name });
+    setFiringLog((log) => [record, ...log].sort(newestFirst));
+    setPotsPage("current");
+    showToast(`${fireType} firing logged: ${plural(ids.size, "pot")} moved to “Fired”`, "Undo", () => {
+      potStore.unfire(record.id);
+      setFiringLog((log) => log.filter((f) => f.id !== record.id));
+    });
   };
   const deleteFiring = (id) => {
     const gone = firingLog.find((f) => f.id === id);
@@ -99,10 +107,10 @@ export default function KilnLoadingPlanner() {
 
   // floating action for the current tab
   let fab = null;
-  if (tab === "pots" && pots.length > 0) fab = <button style={btnGlaze} onClick={() => setTab("kiln")}>{kiln ? "Next: check the kiln →" : "Done scanning → choose kiln"}</button>;
+  if (tab === "pots" && potsPage === "current" && pots.length > 0) fab = <button style={btnGlaze} onClick={() => setTab("kiln")}>{kiln ? "Next: check the kiln →" : "Done scanning → choose kiln"}</button>;
   else if (tab === "kiln" && kiln) fab = <button style={btnGlaze} onClick={() => setTab("plan")}>See the load plan →</button>;
   else if (tab === "plan" && result && result.layers.length > 0 && !planning && !optimising)
-    fab = <LogFiringBar fireType={fireType} onFireTypeChange={setFireType} fireDate={fireDate} onFireDateChange={setFireDate} onLog={logFiring} highlighted={allLoaded} />;
+    fab = <LogFiringBar fireType={fireType} onFireTypeChange={setFireType} fireDate={fireDate} onFireDateChange={setFireDate} onLog={logFiring} highlighted={allLoaded} fullness={kilnFullness(result, kiln)?.fullness ?? null} warnBelow={WARN_BELOW} />;
 
   // the nav's Scan button: same behaviour as the big Scan button on the Pots tab
   const startScan = () => {
@@ -125,6 +133,7 @@ export default function KilnLoadingPlanner() {
       <main style={{ maxWidth: 760, margin: "0 auto", padding: "6px 18px 210px" }}>
         {tab === "pots" && (
           <PotsTab
+            page={potsPage} onPage={setPotsPage} archive={potStore}
             pots={pots} groups={groups}
             onScan={() => scanFileRef.current.click()}
             showManual={showManual} onToggleManual={() => setShowManual(!showManual)}
@@ -141,6 +150,7 @@ export default function KilnLoadingPlanner() {
             loaded={loaded} onToggleLoaded={toggleLoaded} allLoaded={allLoaded}
             gap={gap} onGapChange={setGap} headroom={headroom} onHeadroomChange={setHeadroom}
             halfShelves={halfShelves} firingLog={firingLog} onGoTab={setTab}
+            onAddPots={(list) => { list.forEach(addPot); showToast(`${plural(list.length, "pot")} added to “To fire”`); setPotsPage("current"); }}
           />
         )}
         {tab === "insights" && (

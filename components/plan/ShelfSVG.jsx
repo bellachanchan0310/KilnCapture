@@ -28,7 +28,7 @@ export function ShelfSVG({ layer, kiln, index, gap = 0 }) {
     const key = pref + p.id;
     if (key === selected) picked = { pot: p, plc: g.placements[i] };
     return (
-      <FootprintShape key={key} fp={p.footprint} plc={g.placements[i]} s={s} color={p.color} faded={faded} label={p.label} halo={gap / 2}
+      <FootprintShape key={key} fp={p.footprint} plc={g.placements[i]} s={s} color={p.color} faded={faded || p.ghost} label={p.label} halo={gap / 2}
         selected={key === selected} onSelect={() => setSelected((cur) => (cur === key ? null : key))} />
     );
   });

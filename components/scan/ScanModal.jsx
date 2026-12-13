@@ -3,8 +3,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ShapePreview } from "@/components/footprint/ShapePreview";
 import { MeasureSurface } from "@/components/scan/MeasureSurface";
+import { DecimalField } from "@/components/ui/DecimalField";
 import { Num } from "@/components/ui/Num";
-import { btnGhost, btnPrimary, card, inputStyle, labelStyle } from "@/components/ui/styles";
+import { btnGhost, btnPrimary, card, labelStyle } from "@/components/ui/styles";
 import { plural } from "@/lib/format";
 import { haptic } from "@/lib/haptics";
 import { describeFp, fpLongSideCm, longSide, widestSpan } from "@/lib/geometry/footprint";
@@ -417,8 +418,8 @@ export function ScanModal({ onClose, onSave, onDiscard, potCount = 0, lastHeight
                 <label style={labelStyle}>
                   Length of the red line
                   <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <input type="number" inputMode="decimal" step={0.1} min={0} value={typedCm} placeholder="e.g. 12.5" autoFocus
-                      onChange={(e) => setTypedCm(e.target.value)} style={{ ...inputStyle, width: 110 }} />
+                    <DecimalField value={typedCm} placeholder="e.g. 12.5" autoFocus aria-label="Length of the red line in cm"
+                      onChange={setTypedCm} style={{ width: 110 }} />
                     <span style={{ fontSize: 12, textTransform: "none", letterSpacing: 0 }}>cm</span>
                   </span>
                 </label>)}
@@ -453,10 +454,10 @@ export function ScanModal({ onClose, onSave, onDiscard, potCount = 0, lastHeight
               <label style={labelStyle}>
                 Height
                 <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                  <input type="number" inputMode="decimal" step={0.1} min={0} value={hVal} placeholder="e.g. 10"
+                  <DecimalField value={hVal} placeholder="e.g. 10" aria-label="Height in cm"
                     autoFocus={!heightOk} aria-invalid={!heightOk}
-                    onChange={(e) => { setHVal(e.target.value); setHFromLast(false); }}
-                    style={{ ...inputStyle, width: 100, borderColor: heightOk ? "var(--line)" : "var(--ember)" }} />
+                    onChange={(v) => { setHVal(v); setHFromLast(false); }}
+                    style={{ width: 100, borderColor: heightOk ? "var(--line)" : "var(--ember)" }} />
                   <span style={{ fontSize: 12, textTransform: "none", letterSpacing: 0 }}>cm</span>
                 </span>
               </label>
