@@ -5,7 +5,8 @@ import { plural } from "@/lib/format";
 import { fpArea } from "@/lib/geometry/footprint";
 import { layerAllPots } from "@/lib/packing/planLoad";
 
-// One shelf as a loading step (bottom first), with a "Mark loaded" tick.
+// One shelf as a loading step (bottom first). With onToggle it has a "Mark loaded" tick (Load tab);
+// without, it just shows the shelf (Plan tab).
 export function ShelfStep({ planned, index: i, total, kiln, gap, headroom, shelfArea, isDone, onToggle }) {
   const last = i === total - 1;
   // nothing stands on the top shelf, so it needs no posts
@@ -42,10 +43,10 @@ export function ShelfStep({ planned, index: i, total, kiln, gap, headroom, shelf
             </div>
           )}
         </div>
-        <button onClick={onToggle} aria-pressed={isDone} data-haptic={isDone ? "light" : "medium"} style={{
+        {onToggle && <button onClick={onToggle} aria-pressed={isDone} data-haptic={isDone ? "light" : "medium"} style={{
           ...btnGhost, flexShrink: 0, minHeight: 40, fontWeight: 700,
           ...(isDone ? { background: "var(--glaze)", color: "#fff", borderColor: "var(--glaze)" } : {}),
-        }}>{isDone ? "✓ Loaded" : "Mark loaded"}</button>
+        }}>{isDone ? "✓ Loaded" : "Mark loaded"}</button>}
       </div>
       {!isDone && (
         <>

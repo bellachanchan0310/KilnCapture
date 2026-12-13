@@ -49,6 +49,18 @@ export function usePots(showToast) {
     });
   };
 
+  // the reviewed list from the Add flow: each entry becomes one group of `count` identical pots
+  const addBatch = (entries) => {
+    setPots((ps) => {
+      let groupsSoFar = new Set(ps.map((p) => p.groupId)).size;
+      const added = entries.flatMap(({ footprint, h, name = null, photo = null, heightPhoto = null, count = 1 }) => {
+        const g = uid("g"), color = POT_COLORS[groupsSoFar++ % POT_COLORS.length];
+        return Array.from({ length: count }, () => newPot({ footprint: JSON.parse(JSON.stringify(footprint)), h, photo, heightPhoto, name }, g, color));
+      });
+      return [...ps, ...added];
+    });
+  };
+
   const groups = useMemo(() => groupPots(pots), [pots]);
   const labeledPots = useMemo(() => groups.flatMap((g) =>
     g.members.map((p, k) => ({ ...p, label: k === 0 ? g.base : `${g.base}(${k})` }))), [groups]);
@@ -120,7 +132,7 @@ export function usePots(showToast) {
 
   return {
     pots, groups, labeledPots, drafts, fired,
-    addPot, addCopy, removeCopy, updateGroup, removeGroup,
+    addPot, addBatch, addCopy, removeCopy, updateGroup, removeGroup,
     fire, unfire, saveDraft, openDraft, deleteDraft, refire, forgetFiring,
   };
 }

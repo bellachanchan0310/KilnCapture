@@ -21,14 +21,13 @@ function Shapes({ pots }) {
 
 const when = (d) => new Date(d + "T12:00").toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
 
-// The second page of the Pots tab: sets put aside as drafts, and what went into each firing.
-export function PotsArchive({ drafts, fired, hasCurrent, onOpenDraft, onDeleteDraft, onRefire, onForget }) {
-  const label = { fontSize: 12, color: "var(--muted)", letterSpacing: "0.06em", textTransform: "uppercase", marginTop: 6 };
+// The Drafts and Fired views of the Pots tab: sets put aside for another firing, and what went into each firing.
+export function PotsArchive({ show = "drafts", drafts, fired, hasCurrent, onOpenDraft, onDeleteDraft, onRefire, onForget }) {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-      <div style={label}>Drafts · {drafts.length}</div>
-      {drafts.length === 0 && <div style={{ ...card, color: "var(--muted)", fontSize: 13.5, borderStyle: "dashed" }}>No drafts. On “To fire”, “Save as draft” puts the current pots aside for another day.</div>}
-      {drafts.map((d) => (
+      {show === "drafts" && <div style={{ fontSize: 13.5, color: "var(--muted)", lineHeight: 1.5 }}>Pots you’ve set aside for another firing.</div>}
+      {show === "drafts" && drafts.length === 0 && <div style={{ ...card, color: "var(--muted)", fontSize: 13.5, borderStyle: "dashed" }}>Nothing set aside. On “To fire”, “Set aside for later” keeps the current pots here for another day.</div>}
+      {show === "drafts" && drafts.map((d) => (
         <div key={d.id} style={card}>
           <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "baseline" }}>
             <div style={{ fontWeight: 700, fontSize: 15 }}>{d.name}</div>
@@ -36,15 +35,14 @@ export function PotsArchive({ drafts, fired, hasCurrent, onOpenDraft, onDeleteDr
           </div>
           <Shapes pots={d.pots} />
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <button style={btnPrimary} onClick={() => onOpenDraft(d.id)}>{hasCurrent ? "Add to “To fire”" : "Open to fire"}</button>
+            <button style={btnPrimary} onClick={() => onOpenDraft(d.id)}>{hasCurrent ? "Add to “To fire”" : "Fire these next"}</button>
             <button style={btnGhost} onClick={() => onDeleteDraft(d.id)}>Delete</button>
           </div>
         </div>
       ))}
 
-      <div style={label}>Fired · {fired.length}</div>
-      {fired.length === 0 && <div style={{ ...card, color: "var(--muted)", fontSize: 13.5, borderStyle: "dashed" }}>Nothing fired yet. When you log a firing on the Plan tab, its pots move here.</div>}
-      {fired.map((f) => (
+      {show === "fired" && fired.length === 0 && <div style={{ ...card, color: "var(--muted)", fontSize: 13.5, borderStyle: "dashed" }}>Nothing fired yet. When a firing is logged, its pots move here.</div>}
+      {show === "fired" && fired.map((f) => (
         <div key={f.id} style={card}>
           <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "baseline", flexWrap: "wrap" }}>
             <div style={{ fontWeight: 700, fontSize: 15 }}>{f.type} firing · {f.kiln}</div>

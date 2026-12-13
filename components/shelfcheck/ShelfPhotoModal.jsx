@@ -295,7 +295,7 @@ export function ShelfPhotoModal({ kiln, gap, onClose, onAddPots }) {
               </label>
               <button style={btnGhost} disabled={!(parseFloat(height) > 0)}
                 onClick={() => { onAddPots(result.pots.map((p) => ({ footprint: p.footprint, h: parseFloat(height) }))); onClose(); }}>
-                Add these {result.pots.length} pots to “To fire”
+                Check these {result.pots.length} pots →
               </button>
             </div>
             <button style={btnGhost} onClick={() => { setStage("pick"); setPhoto(null); setOutline(null); setRegions([]); setResult(null); }}>Check another photo</button>

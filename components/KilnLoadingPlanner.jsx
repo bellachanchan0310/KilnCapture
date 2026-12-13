@@ -2,14 +2,22 @@
 
 /* ============================================================
    KILN LOADING PLANNER
-   App shell: owns the app's state and switches between the four tabs.
-   - Pots: scan or type in pots (components/pots, components/scan)
-   - Kiln: the user's own kilns and shelves (components/kiln)
-   - Plan: the shelf-by-shelf load plan (components/plan, lib/packing)
-   - Insights: trends from logged firings (components/insights)
+   App shell: owns the app's state and follows the order of the work.
+   - Add (centre button): every way of getting pots in, ending on one review screen (components/add)
+   - Pots: this firing's pots, with Drafts and Fired (components/pots)
+   - Plan: the load plan (components/plan, lib/packing)
+   - Load: loading the kiln shelf by shelf, then logging the firing (components/load)
+   - History: past firings and trends (components/insights)
+   The kiln is chosen from the chip in the header (components/kiln).
    ============================================================ */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AddSheet } from "@/components/add/AddSheet";
+import { ReviewSheet } from "@/components/add/ReviewSheet";
+import { TypeSizesSheet } from "@/components/add/TypeSizesSheet";
+import { LoadTab } from "@/components/load/LoadTab";
+import { ShelfPhotoModal } from "@/components/shelfcheck/ShelfPhotoModal";
+import { Sheet } from "@/components/ui/Sheet";
 import { InsightsView } from "@/components/insights/InsightsView";
 import { DEFAULT_CUSTOM_KILN } from "@/components/kiln/CustomKilnForm";
 import { KilnTab } from "@/components/kiln/KilnTab";
@@ -32,10 +40,14 @@ import { useMyKilns } from "@/hooks/useMyKilns";
 import { usePots } from "@/hooks/usePots";
 import { useToast } from "@/hooks/useToast";
 import { firingRecord, newestFirst, sampleFirings } from "@/lib/firings";
+import { removeStaged, stage, stagedCount, updateStaged } from "@/lib/staging";
+import { photoSupported } from "@/lib/shelfCheck";
 import { WARN_BELOW, kilnFullness } from "@/lib/fullness";
 import { plural, today } from "@/lib/format";
 import { layerAllPots } from "@/lib/packing/planLoad";
 import { planningKiln, shelfSettings } from "@/lib/shelves";
+
+const METHOD_KEY = "kiln-loader:add-method";
 
 export default function KilnLoadingPlanner() {
   const [tab, setTab] = useState("pots");
@@ -44,8 +56,22 @@ export default function KilnLoadingPlanner() {
   const [haptics, toggleHaptics] = useHapticsSetting();
   const [firingLog, setFiringLog] = useFiringLog();
   const potStore = usePots(showToast);
-  const { pots, groups, labeledPots, addPot, addCopy, removeCopy, updateGroup, removeGroup } = potStore;
-  const [potsPage, setPotsPage] = useState("current"); // "To fire" or "Drafts & fired"
+  const { pots, groups, labeledPots, addCopy, removeCopy, updateGroup, removeGroup } = potStore;
+  const [potsPage, setPotsPage] = useState("current"); // "current" (To fire) | "drafts" | "fired"
+
+  // adding pots: the Add sheet picks a method; every method puts pots on the review list first
+  const [addOpen, setAddOpen] = useState(false);
+  const [addNote, setAddNote] = useState(null); // a line at the top of the Add sheet, e.g. after setup
+  const [flow, setFlow] = useState(null); // "shelf" | "type" while that method's screen is open
+  const [staged, setStaged] = useState([]);
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [reviewNote, setReviewNote] = useState(null);
+  const [lastMethod, setLastMethod] = useState(null);
+  useEffect(() => { try { setLastMethod(localStorage.getItem(METHOD_KEY)); } catch { /* no storage */ } }, []);
+  const rememberMethod = (m) => { setLastMethod(m); try { localStorage.setItem(METHOD_KEY, m); } catch { /* no storage */ } };
+  const stagePots = useCallback((list, from) => setStaged((st) => stage(st, list, from)), []);
+  const openAdd = (note = null) => { setAddNote(note); setAddOpen(true); };
+  const openReview = (note = null) => { setReviewNote(note); setReviewOpen(true); };
 
   // scanning
   const [scanOpen, setScanOpen] = useState(false);
@@ -56,8 +82,7 @@ export default function KilnLoadingPlanner() {
   const [lastHeight, setLastHeight] = useState(null); // prefill for the next pot in a batch
   const scanFileRef = useRef(null);
   const [infoGroup, setInfoGroup] = useState(null);
-  // form drafts live here so they survive switching tabs
-  const [showManual, setShowManual] = useState(false);
+  // form draft lives here so it survives closing the sheet
   const [manual, setManual] = useState(EMPTY_MANUAL_POT);
 
   // kiln: the user's own kilns (saved on this device), and the one being loaded
@@ -75,7 +100,7 @@ export default function KilnLoadingPlanner() {
   // plan
   const [gap, setGap] = useState(0.6);
   const [headroom, setHeadroom] = useState(1.0);
-  const plan = useLoadPlan({ active: tab === "plan", labeledPots, kiln, gap, headroom, halfShelves, shelves });
+  const plan = useLoadPlan({ active: tab === "plan" || tab === "load", labeledPots, kiln, gap, headroom, halfShelves, shelves });
   const { result, planResult, planning, optimising } = plan;
   const [loaded, setLoaded] = useState(() => new Set()); // shelves ticked off while loading
   useEffect(() => { setLoaded(new Set()); }, [planResult]); // a new plan starts loading from scratch
@@ -91,7 +116,6 @@ export default function KilnLoadingPlanner() {
     const record = firingRecord(result, kiln, fireDate, fireType);
     potStore.fire(ids, { id: record.id, date: fireDate, type: fireType, kiln: kiln.name });
     setFiringLog((log) => [record, ...log].sort(newestFirst));
-    setPotsPage("current");
     showToast(`${fireType} firing logged: ${plural(ids.size, "pot")} moved to “Fired”`, "Undo", () => {
       potStore.unfire(record.id);
       setFiringLog((log) => log.filter((f) => f.id !== record.id));
@@ -105,24 +129,41 @@ export default function KilnLoadingPlanner() {
 
   const infoG = groups.find((g) => g.groupId === infoGroup);
 
-  // floating action for the current tab
+  // adding the reviewed pots
+  const addStaged = () => {
+    const n = stagedCount(staged);
+    potStore.addBatch(staged);
+    setStaged([]); setReviewOpen(false);
+    setTab("pots"); setPotsPage("current");
+    showToast(`${plural(n, "pot")} added to “To fire”`);
+  };
+  const pickMethod = (m) => {
+    rememberMethod(m); setAddOpen(false);
+    if (m === "scan") scanFileRef.current?.click(); // straight to the camera
+    else setFlow(m);
+  };
+  const [kilnOpen, setKilnOpen] = useState(false);
+
+  // the floating button always points to the next step: Add pots, See plan, Start loading, log the firing
   let fab = null;
-  if (tab === "pots" && potsPage === "current" && pots.length > 0) fab = <button style={btnGlaze} onClick={() => setTab("kiln")}>{kiln ? "Next: check the kiln →" : "Done scanning → choose kiln"}</button>;
-  else if (tab === "kiln" && kiln) fab = <button style={btnGlaze} onClick={() => setTab("plan")}>See the load plan →</button>;
-  else if (tab === "plan" && result && result.layers.length > 0 && !planning && !optimising)
+  const planReady = result && result.layers.length > 0 && !planning;
+  if (tab === "pots" && potsPage === "current" && pots.length > 0)
+    fab = kiln ? <button style={btnGlaze} onClick={() => setTab("plan")}>See plan →</button> : <button style={btnGlaze} onClick={() => setKilnOpen(true)}>Choose your kiln →</button>;
+  else if (tab === "plan" && planReady) fab = <button style={btnGlaze} onClick={() => { if (optimising) plan.stopOptimising(); setTab("load"); }}>Start loading →</button>;
+  else if (tab === "plan" && kiln && pots.length === 0) fab = <button style={btnGlaze} onClick={() => openAdd()}>+ Add pots</button>;
+  else if (tab === "load" && planReady && !optimising)
     fab = <LogFiringBar fireType={fireType} onFireTypeChange={setFireType} fireDate={fireDate} onFireDateChange={setFireDate} onLog={logFiring} highlighted={allLoaded} fullness={kilnFullness(result, kiln)?.fullness ?? null} warnBelow={WARN_BELOW} />;
 
-  // the nav's Scan button: same behaviour as the big Scan button on the Pots tab
-  const startScan = () => {
-    setTab("pots");
-    scanFileRef.current?.click();
-  };
 
   return (
     <div style={{ minHeight: "100vh", background: "var(--bisque)", color: "var(--ink)", fontFamily: "var(--body)" }}>
       <header style={{ padding: "26px 18px 14px", maxWidth: 760, margin: "0 auto" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
           <KilnLogo height={64} />
+          <button onClick={() => setKilnOpen(true)} aria-label={kiln ? `Kiln: ${kiln.name}. Change kiln` : "Choose your kiln"}
+            style={{ alignSelf: "center", minHeight: 44, maxWidth: 150, padding: "6px 12px", borderRadius: 22, border: `1.5px solid ${kiln ? "var(--line)" : "var(--clay)"}`, background: "#fff", color: "var(--ink)", fontFamily: "inherit", fontSize: 13.5, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+            {kiln ? `${my.selected.model || kiln.name} ▾` : "Choose kiln ▾"}
+          </button>
           <button onClick={toggleHaptics} aria-pressed={haptics} data-haptic="off" title={haptics ? "Vibration on taps: on" : "Vibration on taps: off"}
             style={{ marginLeft: "auto", alignSelf: "center", flexShrink: 0, minHeight: 36, padding: "6px 10px", borderRadius: 10, border: "1.5px solid var(--line)", background: haptics ? "#fff" : "transparent", color: haptics ? "var(--ink)" : "var(--muted)", fontFamily: "inherit", fontSize: 12.5, fontWeight: 600, cursor: "pointer", whiteSpace: "nowrap" }}>
             {haptics ? "〰 Haptics on" : "Haptics off"}
@@ -134,32 +175,29 @@ export default function KilnLoadingPlanner() {
         {tab === "pots" && (
           <PotsTab
             page={potsPage} onPage={setPotsPage} archive={potStore}
-            pots={pots} groups={groups}
-            onScan={() => scanFileRef.current.click()}
-            showManual={showManual} onToggleManual={() => setShowManual(!showManual)}
-            manual={manual} onManualChange={setManual} onAddPot={addPot}
+            pots={pots} groups={groups} onAdd={() => openAdd()}
             onOpenGroup={setInfoGroup} onAddCopy={addCopy} onRemoveCopy={removeCopy}
           />
-        )}
-        {tab === "kiln" && (
-          <KilnTab my={my} newKiln={newKiln} onNewKilnChange={setNewKiln} onSaveNewKiln={saveNewKiln} onRemoved={removeKiln} />
         )}
         {tab === "plan" && (
           <PlanTab
             kiln={kiln} potCount={pots.length} plan={plan}
-            loaded={loaded} onToggleLoaded={toggleLoaded} allLoaded={allLoaded}
             gap={gap} onGapChange={setGap} headroom={headroom} onHeadroomChange={setHeadroom}
-            halfShelves={halfShelves} firingLog={firingLog} onGoTab={setTab}
-            onAddPots={(list) => { list.forEach(addPot); showToast(`${plural(list.length, "pot")} added to “To fire”`); setPotsPage("current"); }}
+            halfShelves={halfShelves} onOpenKiln={() => setKilnOpen(true)} onAdd={() => openAdd()}
           />
         )}
-        {tab === "insights" && (
+        {tab === "load" && (
+          <LoadTab kiln={kiln} potCount={pots.length} plan={plan} gap={gap}
+            loaded={loaded} onToggleLoaded={toggleLoaded} allLoaded={allLoaded} onGoPlan={() => setTab("plan")} />
+        )}
+        {tab === "history" && (
           <InsightsView
             firings={firingLog}
             onLoadSample={() => setFiringLog((log) => [...log, ...sampleFirings()].sort(newestFirst))}
             onClearSample={() => setFiringLog((log) => log.filter((f) => !f.sample))}
             onDelete={deleteFiring}
             onGoPlan={() => setTab("plan")}
+            onChallenge={() => { window.location.href = "/challenge"; }}
           />
         )}
       </main>
@@ -177,13 +215,32 @@ export default function KilnLoadingPlanner() {
 
       <FloatingAction>{fab}</FloatingAction>
       <Toast toast={toast} onDismiss={dismissToast} />
-      <BottomNav tab={tab} onTab={setTab} onScan={startScan} potCount={pots.length} />
+      <BottomNav tab={tab} onTab={setTab} onAdd={() => openAdd()} potCount={pots.length} />
+
+      {addOpen && <AddSheet onClose={() => setAddOpen(false)} onPick={pickMethod} lastUsed={lastMethod} note={addNote}
+        waiting={stagedCount(staged)} onReview={() => { setAddOpen(false); openReview(); }}
+        shelfNote={!kiln ? "Choose your kiln first: the shelf photo is matched to its shape." : !photoSupported(kiln) ? "Not yet for square or rectangular kilns." : null} />}
+      {flow === "type" && <TypeSizesSheet value={manual} onChange={setManual} onStage={(list) => stagePots(list, "type")}
+        waiting={stagedCount(staged)} onReview={() => { setFlow(null); openReview(); }} onClose={() => setFlow(null)} />}
+      {flow === "shelf" && kiln && <ShelfPhotoModal kiln={kiln} gap={gap} onClose={() => setFlow(null)}
+        onAddPots={(list) => { stagePots(list, "shelf"); setFlow(null); openReview(`We found ${plural(list.length, "pot")} on your shelf. Check them and add.`); }} />}
+      {reviewOpen && <ReviewSheet staged={staged} headline={reviewNote}
+        onChange={(id, patch) => setStaged((st) => updateStaged(st, id, patch))}
+        onRemove={(id) => setStaged((st) => removeStaged(st, id))}
+        onAdd={addStaged} onClose={() => setReviewOpen(false)}
+        onAddMore={() => { setReviewOpen(false); openAdd(); }}
+        onDiscard={() => { const gone = staged; setStaged([]); setReviewOpen(false); showToast(`Discarded ${plural(stagedCount(gone), "pot")}`, "Undo", () => { setStaged(gone); setReviewOpen(true); }); }} />}
+      {kilnOpen && (
+        <Sheet title="Your kiln" onClose={() => setKilnOpen(false)}>
+          <KilnTab my={my} newKiln={newKiln} onNewKilnChange={setNewKiln} onSaveNewKiln={saveNewKiln} onRemoved={removeKiln} />
+        </Sheet>
+      )}
 
       {scanOpen && <ScanModal
-        onClose={() => { setScanOpen(false); setPendingPhoto(null); }}
-        onSave={(pot) => { addPot(pot); setLastHeight(pot.h); }}
-        onDiscard={(draft) => showToast("Unsaved pot discarded", "Keep it", () => { addPot(draft); setLastHeight(draft.h); })}
-        potCount={pots.length} lastHeight={lastHeight}
+        onClose={() => { setScanOpen(false); setPendingPhoto(null); if (staged.length) openReview(); }}
+        onSave={(pot) => { stagePots([pot], "scan"); setLastHeight(pot.h); }}
+        onDiscard={(draft) => showToast("Unsaved pot discarded", "Keep it", () => { stagePots([draft], "scan"); setLastHeight(draft.h); openReview(); })}
+        potCount={stagedCount(staged)} lastHeight={lastHeight}
         lastScale={lastScale} onScale={setLastScale} batchMode={batchMode} onBatchMode={setBatchMode} initialPhoto={pendingPhoto}
         sizeLock={sizeLock} onSizeLock={setSizeLock} />}
       {infoG && (
